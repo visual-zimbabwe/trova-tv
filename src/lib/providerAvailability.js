@@ -14,6 +14,7 @@ export const SERVICE_LABELS = {
   itvx: 'ITVX',
   sbs_on_demand: 'SBS On Demand',
   abc_iview: 'ABC iview',
+  kanopy: 'Kanopy',
 };
 
 const DIRECT_SERVICE_NAMES = {
@@ -27,6 +28,7 @@ const DIRECT_SERVICE_NAMES = {
   itvx: new Set(['itvx']),
   sbs_on_demand: new Set(['sbs on demand']),
   abc_iview: new Set(['abc iview']),
+  kanopy: new Set(['kanopy']),
 };
 
 // Services that only legitimately exist in a single market. TMDB occasionally
@@ -134,6 +136,7 @@ export const TMDB_SERVICE_PROVIDER_IDS = {
   itvx: [41, 2300],
   sbs_on_demand: [132],
   abc_iview: [135],
+  kanopy: [191],
 };
 
 export function getProviderIdsForService(serviceKey, _regionCode = null) {

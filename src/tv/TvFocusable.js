@@ -1,39 +1,52 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { forwardRef, useCallback, useRef, useState } from 'react';
 import { Animated, Pressable, StyleSheet, View } from 'react-native';
 import { TV_FOCUS } from './tvTheme';
 
 /**
  * Core 10-Foot TV D-Pad Focusable Primitive.
- * Provides native Android TV D-pad focus handling (`focusable={true}`),
- * restrained scale lift, soft halo glow (`boxShadow`), and gentle highlight
- * (`appearance="text"`) or hairline frame (`appearance="card"`).
+ * Wraps Pressable inside an outer scaling Animated.View so borders, frames,
+ * and glow lift together smoothly on Android TV D-pad focus.
+ *
+ * Appearances:
+ * - 'card': crisp warm-gold/warm-white rim border + lift + soft glow (no fill tint)
+ * - 'pill': floating pill highlight + subtle scale lift (for nav & filter pills)
+ * - 'text': borderless warm-white surface wash + subtle scale lift
  */
-export function TvFocusable({
-  children,
-  onPress,
-  onLongPress,
-  onFocus,
-  onBlur,
-  onFocusChange,
-  focusKey,
-  disabled = false,
-  hasTVPreferredFocus = false,
-  appearance = 'text', // 'text' | 'card'
-  scaleOnFocus,
-  focusBorderColor = TV_FOCUS.ringColor,
-  focusBorderWidth,
-  focusBackgroundColor,
-  borderRadius = 8,
-  style,
-  focusedStyle,
-  accessibilityLabel,
-  accessibilityRole = 'button',
-  testID,
-}) {
+export const TvFocusable = forwardRef(function TvFocusable(
+  {
+    children,
+    onPress,
+    onLongPress,
+    onFocus,
+    onBlur,
+    onFocusChange,
+    focusKey,
+    disabled = false,
+    hasTVPreferredFocus = false,
+    nextFocusUp,
+    nextFocusDown,
+    nextFocusLeft,
+    nextFocusRight,
+    appearance = 'text', // 'text' | 'card' | 'pill'
+    scaleOnFocus,
+    focusBorderColor = TV_FOCUS.ringColor,
+    focusBorderWidth,
+    focusBackgroundColor,
+    focusGlow = TV_FOCUS.glow,
+    borderRadius = 10,
+    style,
+    focusedStyle,
+    accessibilityLabel,
+    accessibilityRole = 'button',
+    testID,
+  },
+  ref,
+) {
   const [focused, setFocused] = useState(false);
   const scaleAnim = useRef(new Animated.Value(1)).current;
 
   const isCard = appearance === 'card';
+  const isPill = appearance === 'pill';
   const defaultScale = isCard ? TV_FOCUS.scale : TV_FOCUS.scaleSmall;
   const rawScale = scaleOnFocus !== undefined ? scaleOnFocus : defaultScale;
   const effectiveScale =
@@ -48,8 +61,8 @@ export function TvFocusable({
       if (effectiveScale !== 1) {
         Animated.spring(scaleAnim, {
           toValue: effectiveScale,
-          friction: 7,
-          tension: 120,
+          friction: 11,
+          tension: 180,
           useNativeDriver: true,
         }).start();
       }
@@ -65,8 +78,8 @@ export function TvFocusable({
       if (effectiveScale !== 1) {
         Animated.spring(scaleAnim, {
           toValue: 1,
-          friction: 8,
-          tension: 120,
+          friction: 12,
+          tension: 170,
           useNativeDriver: true,
         }).start();
       }
@@ -97,7 +110,11 @@ export function TvFocusable({
       ? focusBackgroundColor
       : isCard
         ? null
-        : TV_FOCUS.surface;
+        : isPill
+          ? 'rgba(255, 244, 220, 0.16)'
+          : TV_FOCUS.surface;
+
+  const resolvedGlow = focusGlow || TV_FOCUS.glow;
 
   return (
     <Animated.View
@@ -108,6 +125,7 @@ export function TvFocusable({
       ]}
     >
       <Pressable
+        ref={ref}
         onPress={disabled ? undefined : onPress}
         onLongPress={disabled ? undefined : onLongPress}
         onFocus={handleFocus}
@@ -115,6 +133,10 @@ export function TvFocusable({
         disabled={disabled}
         focusable={!disabled}
         hasTVPreferredFocus={hasTVPreferredFocus}
+        nextFocusUp={nextFocusUp}
+        nextFocusDown={nextFocusDown}
+        nextFocusLeft={nextFocusLeft}
+        nextFocusRight={nextFocusRight}
         accessibilityRole={accessibilityRole}
         accessibilityLabel={accessibilityLabel}
         accessibilityState={{ disabled: Boolean(disabled), selected: focused }}
@@ -128,6 +150,7 @@ export function TvFocusable({
             borderWidth: resolvedBorderWidth,
             boxShadow: TV_FOCUS.glow,
           },
+          focused && resolvedGlow !== TV_FOCUS.glow ? { boxShadow: resolvedGlow } : null,
           focused && resolvedFocusBg ? { backgroundColor: resolvedFocusBg } : null,
           focused && focusedStyle,
           pressed && styles.pressed,
@@ -140,21 +163,21 @@ export function TvFocusable({
       </Pressable>
     </Animated.View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   base: {
     borderColor: 'transparent',
   },
   lifted: {
-    elevation: 16,
+    elevation: 18,
     zIndex: 30,
   },
   inner: {
     flexShrink: 0,
   },
   pressed: {
-    opacity: 0.86,
+    opacity: 0.88,
   },
   disabled: {
     opacity: 0.4,

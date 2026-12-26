@@ -1,20 +1,39 @@
-import React, { memo, useCallback, useRef } from 'react';
+import React, { memo, useCallback, useEffect, useRef } from 'react';
 import { FlatList, StyleSheet, Text, View } from 'react-native';
 import { TvPosterCard } from './TvPosterCard';
 import { TvFocusable } from './TvFocusable';
 import { fonts } from '../theme/tokens';
 import { watchlistEntryKey } from '../lib/watchlistModel';
-import { TV_CARD, TV_FOCUS, TV_SPACE, TV_TYPE } from './tvTheme';
+import { prefetchTvLandscapeArt } from '../lib/tvLandscapeArt';
+import { TV_CARD, TV_COLORS, TV_FOCUS, TV_SPACE, TV_TYPE } from './tvTheme';
+
+function resolveRailCardWidth(variant) {
+  switch (variant) {
+    case 'portrait':
+    case 'poster':
+      return TV_CARD.posterW;
+    case 'compact':
+      return TV_CARD.landscapeCompactW;
+    case 'large':
+      return TV_CARD.landscapeLargeW;
+    case 'backdrop':
+    case 'landscape':
+    default:
+      return TV_CARD.landscapeW;
+  }
+}
 
 /**
- * 10-Foot Horizontal Content Swimlane Rail.
- * Aligns the focused card at a fixed left keyline (`viewPosition: 0`) so card #1
- * never scrolls off-stage and vertical/horizontal D-pad focus is predictable.
+ * Apple TV-Grade 10-Foot Horizontal Content Swimlane Rail.
+ * Defaults to spacious 16:9 landscape cards (`264x148dp`, `22dp` gap, `32dp` vertical rhythm),
+ * aligns the focused card cleanly at the left overscan keyline (`viewPosition: 0`),
+ * and disables subview clipping so scaled focused cards never clip at rail edges.
  */
 export const TvContentRail = memo(function TvContentRail({
   title,
+  subtitle,
   data = [],
-  variant = 'poster',
+  variant = 'landscape', // 'landscape' | 'compact' | 'large' | 'portrait' | 'poster'
   showRank = false,
   savedKeys,
   sortMode,
@@ -24,18 +43,28 @@ export const TvContentRail = memo(function TvContentRail({
   onSelectItem,
   onToggleWatchlist,
   onRailFocus,
+  onItemFocus,
 }) {
   const flatListRef = useRef(null);
   const railYRef = useRef(0);
   const handleSeeAll = onSeeAll || onExplore;
+
+  const isLandscape = variant !== 'portrait' && variant !== 'poster';
+
+  useEffect(() => {
+    if (isLandscape && Array.isArray(data) && data.length > 0) {
+      prefetchTvLandscapeArt(data, 6);
+    }
+  }, [data, isLandscape]);
 
   const notifyRailFocus = useCallback(() => {
     onRailFocus?.(railYRef.current);
   }, [onRailFocus]);
 
   const handleCardFocus = useCallback(
-    (index) => {
+    (item, index) => {
       notifyRailFocus();
+      onItemFocus?.(item, index);
       if (flatListRef.current && index >= 0 && index < data.length) {
         try {
           flatListRef.current.scrollToIndex({
@@ -49,12 +78,12 @@ export const TvContentRail = memo(function TvContentRail({
         }
       }
     },
-    [data.length, notifyRailFocus],
+    [data.length, notifyRailFocus, onItemFocus],
   );
 
   if (!Array.isArray(data) || data.length === 0) return null;
 
-  const baseCardW = variant === 'backdrop' ? TV_CARD.backdropW : TV_CARD.posterW;
+  const baseCardW = resolveRailCardWidth(variant);
   const rankExtra = showRank ? 44 : 0;
   const cardSpan = baseCardW + rankExtra + TV_SPACE.cardGap;
 
@@ -65,66 +94,70 @@ export const TvContentRail = memo(function TvContentRail({
         railYRef.current = e.nativeEvent.layout.y;
       }}
     >
-      {/* Header Row — essential short row label + borderless text actions */}
+      {/* Quiet Editorial Header Row */}
       <View style={styles.headerRow}>
-        <View style={styles.titleGroup}>
-          <View style={styles.titleLine}>
-            <Text numberOfLines={1} style={styles.title}>
-              {title}
+        <View style={styles.titleLine}>
+          <Text numberOfLines={1} style={styles.title}>
+            {title}
+          </Text>
+
+          {subtitle ? (
+            <Text numberOfLines={1} style={styles.subtitle}>
+              {subtitle}
             </Text>
+          ) : null}
 
-            <View style={styles.actionsGroup}>
-              {onToggleSort ? (
-                <TvFocusable
-                  appearance="text"
-                  onPress={onToggleSort}
-                  onFocus={notifyRailFocus}
-                  scaleOnFocus={TV_FOCUS.scaleSmall}
-                  borderRadius={6}
-                  style={styles.headerAction}
-                  accessibilityLabel={`Sort ${title} by ${sortMode === 'year' ? 'rating' : 'year'}`}
-                >
-                  {({ focused }) => (
-                    <Text
-                      style={[
-                        styles.headerActionText,
-                        focused && styles.headerActionTextFocused,
-                      ]}
-                    >
-                      {sortMode === 'year' ? 'Chronological' : 'Top Rated'}
-                    </Text>
-                  )}
-                </TvFocusable>
-              ) : null}
+          <View style={styles.actionsGroup}>
+            {onToggleSort ? (
+              <TvFocusable
+                appearance="text"
+                onPress={onToggleSort}
+                onFocus={notifyRailFocus}
+                scaleOnFocus={TV_FOCUS.scaleSmall}
+                borderRadius={6}
+                style={styles.headerAction}
+                accessibilityLabel={`Sort ${title} by ${sortMode === 'year' ? 'rating' : 'year'}`}
+              >
+                {({ focused }) => (
+                  <Text
+                    style={[
+                      styles.headerActionText,
+                      focused && styles.headerActionTextFocused,
+                    ]}
+                  >
+                    {sortMode === 'year' ? 'Chronological' : 'Top Rated'}
+                  </Text>
+                )}
+              </TvFocusable>
+            ) : null}
 
-              {handleSeeAll ? (
-                <TvFocusable
-                  appearance="text"
-                  onPress={handleSeeAll}
-                  onFocus={notifyRailFocus}
-                  scaleOnFocus={TV_FOCUS.scaleSmall}
-                  borderRadius={6}
-                  style={styles.headerAction}
-                  accessibilityLabel={`See all ${title}`}
-                >
-                  {({ focused }) => (
-                    <Text
-                      style={[
-                        styles.headerActionText,
-                        focused && styles.headerActionTextFocused,
-                      ]}
-                    >
-                      See All
-                    </Text>
-                  )}
-                </TvFocusable>
-              ) : null}
-            </View>
+            {handleSeeAll ? (
+              <TvFocusable
+                appearance="text"
+                onPress={handleSeeAll}
+                onFocus={notifyRailFocus}
+                scaleOnFocus={TV_FOCUS.scaleSmall}
+                borderRadius={6}
+                style={styles.headerAction}
+                accessibilityLabel={`See all ${title}`}
+              >
+                {({ focused }) => (
+                  <Text
+                    style={[
+                      styles.headerActionText,
+                      focused && styles.headerActionTextFocused,
+                    ]}
+                  >
+                    See All
+                  </Text>
+                )}
+              </TvFocusable>
+            ) : null}
           </View>
         </View>
       </View>
 
-      {/* Horizontal Card Swimlane */}
+      {/* Horizontal Landscape Swimlane */}
       <FlatList
         ref={flatListRef}
         horizontal
@@ -133,9 +166,11 @@ export const TvContentRail = memo(function TvContentRail({
           `${watchlistEntryKey(item) || item.tmdbId || item.id || idx}-${idx}`
         }
         showsHorizontalScrollIndicator={false}
+        removeClippedSubviews={false}
+        snapToAlignment="start"
         contentContainerStyle={styles.listContent}
-        initialNumToRender={7}
-        maxToRenderPerBatch={8}
+        initialNumToRender={5}
+        maxToRenderPerBatch={6}
         windowSize={5}
         getItemLayout={(_, index) => ({
           length: cardSpan,
@@ -161,7 +196,7 @@ export const TvContentRail = memo(function TvContentRail({
                 saved={isSaved}
                 onPress={onSelectItem}
                 onLongPress={onToggleWatchlist}
-                onFocus={() => handleCardFocus(index)}
+                onFocus={() => handleCardFocus(item, index)}
               />
             </View>
           );
@@ -182,20 +217,25 @@ const styles = StyleSheet.create({
     marginBottom: 4,
     paddingHorizontal: TV_SPACE.overscanX,
   },
-  titleGroup: {
-    flex: 1,
-  },
   titleLine: {
     alignItems: 'center',
+    flex: 1,
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 16,
+    gap: 14,
   },
   title: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.railTitle,
     fontWeight: '700',
+    letterSpacing: -0.2,
+  },
+  subtitle: {
+    color: TV_COLORS.textMuted,
+    fontFamily: fonts.label,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '600',
   },
   actionsGroup: {
     alignItems: 'center',
@@ -211,18 +251,18 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   headerActionText: {
-    color: '#B5AFA4',
+    color: TV_COLORS.textMuted,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.meta,
     fontWeight: '700',
   },
   headerActionTextFocused: {
     color: '#FFFFFF',
-    fontWeight: '700',
+    fontWeight: '800',
   },
   listContent: {
     paddingHorizontal: TV_SPACE.overscanX,
-    paddingVertical: 12,
+    paddingVertical: 14,
   },
   cardSlot: {
     marginRight: TV_SPACE.cardGap,

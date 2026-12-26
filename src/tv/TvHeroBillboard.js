@@ -1,15 +1,21 @@
-import React, { useEffect, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Image as ExpoImage } from 'expo-image';
 import { TvFocusable } from './TvFocusable';
-import { MediaArtwork } from '../components/MediaArtwork';
-import { GOLD_ACCENT } from '../theme/programme';
+import { TrailerModal } from '../components/TrailerModal';
 import { fonts } from '../theme/tokens';
 import { resolveRatingValue } from '../lib/ratings';
 import { watchlistEntryKey } from '../lib/watchlistModel';
 import { fetchHeroSpotlightDetail } from '../lib/tmdb';
-import { TV_FOCUS, TV_SPACE, TV_TYPE } from './tvTheme';
+import { useTvLandscapeArt, normalizeTvBackdropUrl } from '../lib/tvLandscapeArt';
+import { pickBestTrailer, rankTrailerCandidates } from '../lib/trailerPicker';
+import { trovaToast as toastiva } from '../lib/trovaToast';
+import { TV_COLORS, TV_FOCUS, TV_GRADIENTS, TV_SPACE, TV_TYPE } from './tvTheme';
+
+const TMDB_BASE = 'https://api.themoviedb.org/3';
+const FALLBACK_BEARER =
+  'eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiI4ZWNkNDE1YWJhY2VmMzYxM2I5NDc1MWQ5OWRhODU2YSIsIm5iZiI6MTc3MTgwMDUzOS45ODU5OTk4LCJzdWIiOiI2OTliODdkYmYwMTE1NmYxNDljNWE1MTgiLCJzY29wZXMiOlsiYXBpX3JlYWQiXSwidmVyc2lvbiI6MX0.oXCB5rLBXE6TwtgHGup4lEEX-dI0uTXGUVP8PQesics';
 
 function formatHeroRuntime(minutes, mediaType) {
   if (!minutes || minutes <= 0) return null;
@@ -20,11 +26,36 @@ function formatHeroRuntime(minutes, mediaType) {
   return mins ? `${hrs}h ${mins}m` : `${hrs}h`;
 }
 
+async function fetchVideosForHero(mediaType, tmdbId) {
+  if (!tmdbId) return [];
+  const type = mediaType === 'tv' ? 'tv' : 'movie';
+  const envKey =
+    (typeof process !== 'undefined' &&
+      process.env &&
+      (process.env.EXPO_PUBLIC_TMDB_API_KEY || process.env.TMDB_API_KEY)) ||
+    '';
+  const trimmed = String(envKey).trim();
+  const useApiKey = Boolean(trimmed && !trimmed.startsWith('eyJ'));
+  const headers = useApiKey
+    ? { Accept: 'application/json' }
+    : { Accept: 'application/json', Authorization: `Bearer ${trimmed || FALLBACK_BEARER}` };
+  const qs = useApiKey ? `?api_key=${encodeURIComponent(trimmed)}` : '';
+
+  try {
+    const res = await fetch(`${TMDB_BASE}/${type}/${tmdbId}/videos${qs}`, { headers });
+    if (!res.ok) return [];
+    const data = await res.json().catch(() => null);
+    return Array.isArray(data?.results) ? data.results : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
- * 10-Foot Widescreen 16:9 Hero Billboard.
- * Automatically enriches spotlight items with 4K textless widescreen backdrops,
- * official title treatment logos, theatrical poster artwork, and synopses.
- * Designed to blend seamlessly onto the #040301 canvas with zero hard borders or icon clutter.
+ * Full-bleed Apple TV+ Cinematic Hero Billboard (~338dp).
+ * Displays high-res w1280 backdrop + official English PNG title logo over
+ * seamless 5-stop #040301 cinema scrims, minimal 1-line metadata, concise
+ * 2-line overview, and 4 crisp remote actions (Play, Trailer, Watchlist, Details).
  */
 export function TvHeroBillboard({
   items = [],
@@ -36,16 +67,23 @@ export function TvHeroBillboard({
 }) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [enrichedMap, setEnrichedMap] = useState({});
+  const [trailerState, setTrailerState] = useState({
+    visible: false,
+    loading: false,
+    url: null,
+    candidates: [],
+    type: 'Trailer',
+  });
 
   useEffect(() => {
-    if (!items || items.length <= 1) return undefined;
+    if (!items || items.length <= 1 || trailerState.visible) return undefined;
     const timer = setInterval(() => {
       setActiveIndex((prev) => (prev + 1) % items.length);
     }, 12000);
     return () => clearInterval(timer);
-  }, [items]);
+  }, [items, trailerState.visible]);
 
-  // Enrich active and next spotlight items with 4K backdrop, titleLogo, synopsis, and genres
+  // Enrich active and next spotlight items with synopsis, runtime, and rating
   useEffect(() => {
     if (!items || items.length === 0) return undefined;
     let cancelled = false;
@@ -74,21 +112,60 @@ export function TvHeroBillboard({
     };
   }, [activeIndex, items, enrichedMap]);
 
-  if (!items || items.length === 0) return null;
+  const safeIndex = items && items.length > 0 ? activeIndex % items.length : 0;
+  const rawItem = items && items.length > 0 ? items[safeIndex] : null;
+  const art = useTvLandscapeArt(rawItem);
 
-  const safeIndex = activeIndex % items.length;
-  const rawItem = items[safeIndex];
-  if (!rawItem) return null;
+  const mType = rawItem?.mediaType || 'movie';
+  const cacheKey = rawItem?.tmdbId ? `${mType}:${rawItem.tmdbId}` : null;
+  const enriched = cacheKey ? enrichedMap[cacheKey] || null : null;
+  const item = useMemo(
+    () => (rawItem ? (enriched ? { ...rawItem, ...enriched } : rawItem) : null),
+    [rawItem, enriched],
+  );
 
-  const mType = rawItem.mediaType || 'movie';
-  const cacheKey = `${mType}:${rawItem.tmdbId}`;
-  const enriched = enrichedMap[cacheKey] || null;
-  const item = enriched ? { ...rawItem, ...enriched } : rawItem;
+  const handleOpenTrailer = useCallback(async () => {
+    if (!item) return;
+    if (item.trailer && item.trailer !== 'N/A') {
+      setTrailerState({
+        visible: true,
+        loading: false,
+        url: item.trailer,
+        candidates: item.trailerCandidates || [{ url: item.trailer, type: 'Trailer' }],
+        type: item.trailerType || 'Trailer',
+      });
+      return;
+    }
+
+    setTrailerState((prev) => ({ ...prev, loading: true }));
+    const videos = await fetchVideosForHero(mType, item.tmdbId);
+    const ranked = rankTrailerCandidates(videos);
+    const best = ranked[0] || pickBestTrailer(videos);
+    if (best?.url) {
+      setTrailerState({
+        visible: true,
+        loading: false,
+        url: best.url,
+        candidates: ranked.length > 0 ? ranked : [best],
+        type: best.type || 'Trailer',
+      });
+    } else {
+      setTrailerState((prev) => ({ ...prev, loading: false }));
+      toastiva.info('No trailer available for this title.');
+    }
+  }, [item, mType]);
+
+  if (!item) return null;
 
   const backdropUri =
-    item.heroBackdropUrl || item.backdropUrl || item.posterUrl || item.Poster;
-  const posterUri = item.posterUrl || item.Poster || item.backdropUrl;
-  const titleLogo = item.titleLogo?.url ? item.titleLogo : null;
+    normalizeTvBackdropUrl(art.backdropUrl, 'w1280') ||
+    normalizeTvBackdropUrl(item.heroBackdropUrl || item.backdropUrl, 'w1280') ||
+    item.posterUrl ||
+    item.Poster ||
+    null;
+
+  const titleLogoUrl = art.titleLogoUrl || item.titleLogo?.url || null;
+  const titleLogoAr = art.titleLogoAspectRatio || item.titleLogo?.aspectRatio || null;
 
   const ratingVal = resolveRatingValue(item);
   const ratingText =
@@ -98,28 +175,19 @@ export function TvHeroBillboard({
         ? String(item.rating).split('/')[0]
         : null;
   const yearText = item.year || item.releaseYear || '';
-  const runtimeText = formatHeroRuntime(item.runtimeMinutes, mType);
-  const typeText = mType === 'tv' ? 'TV Series' : 'Feature Film';
+  const runtimeText = formatHeroRuntime(item.runtimeMinutes || item.runtime, mType);
 
-  const genresText = Array.isArray(item.genres)
-    ? item.genres.slice(0, 3).join(', ')
-    : typeof item.genres === 'string' && item.genres !== 'Unknown Genre' && item.genres !== 'N/A'
-      ? item.genres
-      : '';
+  const metaParts = [
+    yearText,
+    runtimeText,
+    ratingText ? `IMDb ${ratingText}` : null,
+  ].filter(Boolean);
 
   const synopsisText =
     (item.synopsis && item.synopsis !== 'No synopsis available.' ? item.synopsis : null) ||
     item.overview ||
     item.plot ||
     null;
-
-  const metaParts = [
-    typeText,
-    yearText,
-    runtimeText,
-    ratingText ? `IMDb ${ratingText}` : null,
-    genresText,
-  ].filter(Boolean);
 
   const key = watchlistEntryKey(item);
   const isSaved = Boolean(
@@ -132,68 +200,68 @@ export function TvHeroBillboard({
 
   return (
     <View style={styles.heroWrap}>
-      {/* Widescreen 16:9 Cinema Still Stage */}
+      {/* Full-bleed 16:9 w1280 Cinema Backdrop */}
       {backdropUri ? (
         <ExpoImage
           source={{ uri: backdropUri }}
-          style={styles.heroBackdrop}
+          style={StyleSheet.absoluteFill}
           contentFit="cover"
           contentPosition="top center"
-          transition={450}
+          cachePolicy="memory-disk"
+          recyclingKey={backdropUri}
+          transition={350}
         />
       ) : (
-        <View style={[styles.heroBackdrop, { backgroundColor: '#0C0A07' }]} />
+        <View style={[StyleSheet.absoluteFill, { backgroundColor: TV_COLORS.surface }]} />
       )}
 
-      {/* Multi-stop horizontal vignette so backdrop melts seamlessly into #040301 */}
+      {/* Seamless Left Cinema Scrim */}
       <LinearGradient
+        pointerEvents="none"
         colors={[
           '#040301',
-          '#040301',
-          'rgba(4,3,1,0.92)',
-          'rgba(4,3,1,0.58)',
-          'rgba(4,3,1,0.18)',
+          'rgba(4, 3, 1, 0.90)',
+          'rgba(4, 3, 1, 0.56)',
+          'rgba(4, 3, 1, 0.16)',
           'transparent',
         ]}
-        locations={[0, 0.22, 0.42, 0.64, 0.84, 1]}
+        locations={[0, 0.24, 0.48, 0.72, 1]}
         start={{ x: 0, y: 0.5 }}
         end={{ x: 1, y: 0.5 }}
         style={StyleSheet.absoluteFill}
       />
 
-      {/* Top and bottom canvas melt */}
+      {/* Seamless Bottom & Top Canvas Melt */}
       <LinearGradient
-        colors={['rgba(4,3,1,0.55)', 'transparent', 'rgba(4,3,1,0.88)', '#040301']}
-        locations={[0, 0.28, 0.82, 1]}
+        pointerEvents="none"
+        colors={[
+          'rgba(4, 3, 1, 0.42)',
+          'transparent',
+          'rgba(4, 3, 1, 0.34)',
+          'rgba(4, 3, 1, 0.86)',
+          '#040301',
+        ]}
+        locations={[0, 0.22, 0.58, 0.86, 1]}
         style={StyleSheet.absoluteFill}
       />
 
-      {/* Foreground Stage: Framed 2:3 Theatrical Key Art + Editorial Column */}
-      <View style={styles.foregroundRow}>
-        {posterUri ? (
-          <View style={styles.posterCard}>
-            <MediaArtwork
-              uri={posterUri}
-              title={item.title || item.name}
-              variant="poster"
-              style={styles.posterImage}
-            />
-          </View>
-        ) : null}
-
+      {/* Foreground Editorial Column */}
+      <View style={styles.foreground}>
         <View style={styles.editorialCol}>
-          {titleLogo ? (
+          {titleLogoUrl ? (
             <ExpoImage
-              source={{ uri: titleLogo.url }}
+              source={{ uri: titleLogoUrl }}
               style={[
                 styles.logoImage,
-                titleLogo.aspectRatio
-                  ? { width: Math.min(340, Math.round(64 * titleLogo.aspectRatio)) }
+                titleLogoAr
+                  ? { width: Math.min(360, Math.round(68 * titleLogoAr)) }
                   : null,
               ]}
               contentFit="contain"
-              contentPosition="left center"
-              transition={250}
+              contentPosition="left bottom"
+              cachePolicy="memory-disk"
+              recyclingKey={titleLogoUrl}
+              transition={200}
             />
           ) : (
             <Text numberOfLines={2} style={styles.heroTitle}>
@@ -201,9 +269,11 @@ export function TvHeroBillboard({
             </Text>
           )}
 
-          <Text numberOfLines={1} style={styles.metaLine}>
-            {metaParts.join('  ·  ')}
-          </Text>
+          {metaParts.length > 0 ? (
+            <Text numberOfLines={1} style={styles.metaLine}>
+              {metaParts.join('  ·  ')}
+            </Text>
+          ) : null}
 
           {synopsisText ? (
             <Text numberOfLines={2} style={styles.synopsis}>
@@ -211,49 +281,58 @@ export function TvHeroBillboard({
             </Text>
           ) : null}
 
-          {/* Clean Borderless Text Actions */}
+          {/* 4 Crisp Apple TV+ Actions */}
           <View style={styles.ctaRow}>
             <TvFocusable
-              appearance="text"
+              appearance="pill"
               hasTVPreferredFocus={true}
               onFocus={onHeroFocus}
               onPress={() => (onPlayNow ? onPlayNow(item) : onSelectItem?.(item))}
               scaleOnFocus={TV_FOCUS.scaleSmall}
-              borderRadius={8}
-              style={styles.textBtn}
-              accessibilityLabel={`Watch ${item.title || item.name} now`}
+              borderRadius={999}
+              focusBackgroundColor={TV_COLORS.goldLight}
+              focusGlow={TV_FOCUS.goldGlow}
+              style={styles.playBtnWrap}
+              accessibilityLabel={`Play ${item.title || item.name}`}
             >
-              {({ focused }) => (
-                <Text style={[styles.textBtnLabel, focused && styles.textBtnLabelFocused]}>
-                  Watch Now
-                </Text>
-              )}
+              <LinearGradient
+                colors={TV_GRADIENTS.selection}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+                style={styles.playBtnGradient}
+              >
+                <Text style={styles.playBtnLabel}>Play</Text>
+              </LinearGradient>
             </TvFocusable>
 
             <TvFocusable
-              appearance="text"
+              appearance="pill"
               onFocus={onHeroFocus}
-              onPress={() => onSelectItem?.(item)}
+              onPress={handleOpenTrailer}
               scaleOnFocus={TV_FOCUS.scaleSmall}
-              borderRadius={8}
-              style={styles.textBtn}
-              accessibilityLabel={`More info for ${item.title || item.name}`}
+              borderRadius={999}
+              style={styles.secondaryPill}
+              accessibilityLabel={`Watch trailer for ${item.title || item.name}`}
             >
-              {({ focused }) => (
-                <Text style={[styles.textBtnLabel, focused && styles.textBtnLabelFocused]}>
-                  More Info
-                </Text>
-              )}
+              {({ focused }) =>
+                trailerState.loading ? (
+                  <ActivityIndicator size="small" color={TV_COLORS.gold} />
+                ) : (
+                  <Text style={[styles.secondaryLabel, focused && styles.secondaryLabelFocused]}>
+                    Trailer
+                  </Text>
+                )
+              }
             </TvFocusable>
 
             {onToggleWatchlist ? (
               <TvFocusable
-                appearance="text"
+                appearance="pill"
                 onFocus={onHeroFocus}
                 onPress={() => onToggleWatchlist(item)}
                 scaleOnFocus={TV_FOCUS.scaleSmall}
-                borderRadius={8}
-                style={styles.textBtn}
+                borderRadius={999}
+                style={styles.secondaryPill}
                 accessibilityLabel={
                   isSaved
                     ? `Remove ${item.title || item.name} from Watchlist`
@@ -263,112 +342,133 @@ export function TvHeroBillboard({
                 {({ focused }) => (
                   <Text
                     style={[
-                      styles.textBtnLabel,
-                      isSaved && { color: GOLD_ACCENT },
-                      focused && styles.textBtnLabelFocused,
+                      styles.secondaryLabel,
+                      isSaved && { color: TV_COLORS.gold },
+                      focused && styles.secondaryLabelFocused,
                     ]}
                   >
-                    {isSaved ? 'In Watchlist' : 'Add to Watchlist'}
+                    {isSaved ? 'Saved' : '+ Watchlist'}
                   </Text>
                 )}
               </TvFocusable>
             ) : null}
+
+            <TvFocusable
+              appearance="pill"
+              onFocus={onHeroFocus}
+              onPress={() => onSelectItem?.(item)}
+              scaleOnFocus={TV_FOCUS.scaleSmall}
+              borderRadius={999}
+              style={styles.secondaryPill}
+              accessibilityLabel={`Details for ${item.title || item.name}`}
+            >
+              {({ focused }) => (
+                <Text style={[styles.secondaryLabel, focused && styles.secondaryLabelFocused]}>
+                  Details
+                </Text>
+              )}
+            </TvFocusable>
           </View>
         </View>
       </View>
+
+      <TrailerModal
+        visible={trailerState.visible}
+        trailerUrl={trailerState.url}
+        candidates={trailerState.candidates}
+        trailerType={trailerState.type}
+        posterUrl={backdropUri}
+        title={item.title || item.name}
+        onClose={() => setTrailerState((prev) => ({ ...prev, visible: false }))}
+      />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   heroWrap: {
-    height: 332,
+    height: 338,
     justifyContent: 'flex-end',
-    marginBottom: 14,
+    marginBottom: 18,
     overflow: 'hidden',
     position: 'relative',
     width: '100%',
   },
-  heroBackdrop: {
-    ...StyleSheet.absoluteFillObject,
-    left: '20%',
-  },
-  foregroundRow: {
-    alignItems: 'flex-end',
-    flexDirection: 'row',
-    gap: 24,
-    paddingBottom: 18,
+  foreground: {
+    paddingBottom: 22,
     paddingHorizontal: TV_SPACE.overscanX,
     zIndex: 5,
   },
-  posterCard: {
-    backgroundColor: '#0E0C09',
-    borderRadius: 10,
-    elevation: 10,
-    height: 210,
-    overflow: 'hidden',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.6,
-    shadowRadius: 16,
-    width: 140,
-  },
-  posterImage: {
-    height: '100%',
-    width: '100%',
-  },
   editorialCol: {
-    flex: 1,
-    maxWidth: '72%',
+    maxWidth: '58%',
   },
   logoImage: {
-    height: 62,
-    marginBottom: 8,
-    width: 260,
+    height: 68,
+    marginBottom: 10,
+    width: 280,
   },
   heroTitle: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.display,
     fontSize: TV_TYPE.hero,
     fontWeight: '800',
-    letterSpacing: -0.5,
-    lineHeight: 39,
-    marginBottom: 6,
+    letterSpacing: -0.6,
+    lineHeight: 40,
+    marginBottom: 8,
   },
   metaLine: {
-    color: '#D8D2C7',
+    color: TV_COLORS.textSecondary,
     fontFamily: fonts.label,
     fontSize: TV_TYPE.meta,
     fontWeight: '600',
     marginBottom: 8,
   },
   synopsis: {
-    color: '#C7C1B7',
+    color: '#D4CEC4',
     fontFamily: fonts.body,
     fontSize: TV_TYPE.body,
     lineHeight: 22,
-    marginBottom: 14,
+    marginBottom: 18,
   },
   ctaRow: {
     alignItems: 'center',
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 18,
+    flexWrap: 'nowrap',
+    gap: 14,
   },
-  textBtn: {
+  playBtnWrap: {
+    overflow: 'hidden',
+  },
+  playBtnGradient: {
     alignItems: 'center',
+    borderRadius: 999,
     justifyContent: 'center',
     minHeight: TV_SPACE.targetMin,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
+    minWidth: 112,
+    paddingHorizontal: 26,
+    paddingVertical: 11,
   },
-  textBtnLabel: {
-    color: '#E6E1D7',
+  playBtnLabel: {
+    color: TV_COLORS.goldInk,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.button,
+    fontWeight: '800',
+  },
+  secondaryPill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(245, 238, 225, 0.10)',
+    justifyContent: 'center',
+    minHeight: TV_SPACE.targetMin,
+    paddingHorizontal: 20,
+    paddingVertical: 11,
+  },
+  secondaryLabel: {
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.button,
     fontWeight: '700',
   },
-  textBtnLabelFocused: {
+  secondaryLabelFocused: {
     color: '#FFFFFF',
     fontWeight: '800',
   },

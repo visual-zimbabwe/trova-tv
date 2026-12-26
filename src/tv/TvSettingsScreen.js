@@ -17,6 +17,7 @@ export function TvSettingsScreen({
   watchlistCount = 0,
   collectionsCount = 0,
   onClearRecent,
+  onNavigateTab,
 }) {
   const [quota, setQuota] = useState(getRateQuotaSnapshot);
 
@@ -50,12 +51,12 @@ export function TvSettingsScreen({
             <Text style={styles.kvVal}>armeabi-v7a & arm64-v8a</Text>
           </View>
           <View style={styles.kvRow}>
-            <Text style={styles.kvKey}>Video Players</Text>
-            <Text style={styles.kvVal}>TrovaPlayerActivity (D-Pad OSD) + mpv-android</Text>
+            <Text style={styles.kvKey}>Video Player</Text>
+            <Text style={styles.kvVal}>mpv-android (Direct Primary)</Text>
           </View>
           <View style={styles.kvRow}>
             <Text style={styles.kvKey}>Auto Subtitles</Text>
-            <Text style={styles.kvVal}>English UTF-8 SRT (OpenSubtitles / Subdl / Podnapisi)</Text>
+            <Text style={styles.kvVal}>English SRT (Auto)</Text>
           </View>
           <View style={styles.kvRow}>
             <Text style={styles.kvKey}>Saved Library</Text>
@@ -64,7 +65,7 @@ export function TvSettingsScreen({
             </Text>
           </View>
 
-          <View style={{ marginTop: 14, alignItems: 'flex-start' }}>
+          <View style={{ marginTop: 14, flexDirection: 'row', gap: 16, alignItems: 'center' }}>
             <TvFocusable
               appearance="text"
               hasTVPreferredFocus={true}
@@ -79,6 +80,22 @@ export function TvSettingsScreen({
                 </Text>
               )}
             </TvFocusable>
+
+            {onNavigateTab ? (
+              <TvFocusable
+                appearance="text"
+                onPress={() => onNavigateTab('downloads')}
+                scaleOnFocus={1.04}
+                borderRadius={8}
+                style={styles.actionBtn}
+              >
+                {({ focused }) => (
+                  <Text style={[styles.actionBtnText, focused && styles.textFocused]}>
+                    Offline Downloads
+                  </Text>
+                )}
+              </TvFocusable>
+            ) : null}
           </View>
         </View>
 
@@ -138,20 +155,26 @@ const styles = StyleSheet.create({
     marginBottom: 14,
   },
   kvRow: {
+    alignItems: 'flex-start',
     flexDirection: 'row',
+    gap: 16,
     justifyContent: 'space-between',
     paddingVertical: 10,
   },
   kvKey: {
     color: '#ABA59B',
+    flexShrink: 0,
     fontFamily: fonts.label,
     fontSize: TV_TYPE.meta,
   },
   kvVal: {
     color: '#F5EEE1',
+    flex: 1,
+    flexShrink: 1,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.meta,
     fontWeight: '600',
+    textAlign: 'right',
   },
   actionBtn: {
     alignItems: 'center',
