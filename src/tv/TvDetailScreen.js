@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  FlatList,
+  Modal,
   ScrollView,
   StyleSheet,
   Text,
@@ -12,9 +14,9 @@ import { TvFocusable } from './TvFocusable';
 import { TvContentRail } from './TvContentRail';
 import { MediaArtwork } from '../components/MediaArtwork';
 import { TrailerModal } from '../components/TrailerModal';
-import { GOLD_ACCENT } from '../theme/programme';
 import { fonts } from '../theme/tokens';
-import { TV_SPACE, TV_TYPE } from './tvTheme';
+import { TV_COLORS, TV_FOCUS, TV_GRADIENTS, TV_SPACE, TV_TYPE } from './tvTheme';
+import { useTvLandscapeArt } from '../lib/tvLandscapeArt';
 import {
   fetchSeasonEpisodes,
   fetchTitleCollection,
@@ -34,6 +36,8 @@ import { pickBestTrailer } from '../lib/trailerPicker';
 import { formatNextEpisodeLabel } from '../lib/tvmaze';
 import { serviceLabelsForRow } from '../lib/providerAvailability';
 
+const QUALITY_FILTERS = ['All', '4K', '1080p', '720p'];
+
 function formatRuntime(minutes, mediaType) {
   if (!minutes || minutes <= 0) return null;
   if (mediaType === 'tv') return `${minutes}m / ep`;
@@ -43,10 +47,42 @@ function formatRuntime(minutes, mediaType) {
   return mins ? `${hrs}h ${mins}m` : `${hrs}h`;
 }
 
+function matchesQualityFilter(stream, quality) {
+  if (!quality || quality === 'All') return true;
+  const res = String(stream?.attributes?.resolution || '').toLowerCase();
+  const name = String(stream?.name || '').toLowerCase();
+  if (quality === '4K') {
+    return res.includes('2160') || res.includes('4k') || name.includes('2160p') || name.includes('4k');
+  }
+  if (quality === '1080p') {
+    return res.includes('1080') || name.includes('1080p');
+  }
+  if (quality === '720p') {
+    return res.includes('720') || name.includes('720p');
+  }
+  return true;
+}
+
+function pickBestHealthyStream(list = []) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const healthy = list.filter((s) => !isDeadOrArchiveStream(s));
+  const pool = healthy.length > 0 ? healthy : list;
+  // Prefer high-resolution (4K / 1080p) with strong seeder count
+  const ranked = [...pool].sort((a, b) => {
+    const score = (s) => {
+      const res = String(s?.attributes?.resolution || '').toLowerCase();
+      const resBonus = res.includes('2160') || res.includes('4k') ? 220 : res.includes('1080') ? 180 : 80;
+      const seeds = Math.min(Number(s?.seeders) || 0, 500);
+      return resBonus + seeds;
+    };
+    return score(b) - score(a);
+  });
+  return ranked[0] || pool[0] || null;
+}
+
 /**
- * S03 & S04: 10-Foot Title Detail, Multi-Critic Scorecard, Season/Episode Browser,
- * Where-to-Watch Country Atlas, and Peer Swarm Stream Hub.
- * Polished to blend seamlessly onto the dark canvas without icon overload or hard borders.
+ * S03 & S04: Apple TV+ 10-Foot Cinema Detail, Easy Trailer, Direct MPV Play,
+ * Dedicated Source Picker Modal, Season/Episode Browser, and Landscape Recommendations.
  */
 export function TvDetailScreen({
   detailEntry,
@@ -63,9 +99,11 @@ export function TvDetailScreen({
 
   const [streams, setStreams] = useState([]);
   const [streamsLoading, setStreamsLoading] = useState(false);
-  const [showAllStreams, setShowAllStreams] = useState(false);
+  const [sourcesModalOpen, setSourcesModalOpen] = useState(false);
+  const [qualityFilter, setQualityFilter] = useState('All');
   const [showDeadStreams, setShowDeadStreams] = useState(false);
   const [launchingKey, setLaunchingKey] = useState(null);
+  const [playStatus, setPlayStatus] = useState(null);
   const [trailerOpen, setTrailerOpen] = useState(false);
 
   // TV Series Seasons & Episodes state
@@ -78,7 +116,6 @@ export function TvDetailScreen({
   const [episodes, setEpisodes] = useState([]);
   const [episodesLoading, setEpisodesLoading] = useState(false);
   const [seasonPacks, setSeasonPacks] = useState([]);
-  const [showSeasonPacksDrawer, setShowSeasonPacksDrawer] = useState(false);
   const [showDeadSeasonPacks, setShowDeadSeasonPacks] = useState(false);
   const [episodeSwarms, setEpisodeSwarms] = useState({});
   const [showDeadEpisodeSwarms, setShowDeadEpisodeSwarms] = useState({});
@@ -108,9 +145,21 @@ export function TvDetailScreen({
   const title = result?.Title || result?.title || 'Untitled';
   const originalTitle = result?.originalTitle || title;
   const year = result?.Year || result?.year || '';
-  const backdropUri =
+  const fallbackBackdropUri =
     result?.heroBackdropUrl || result?.backdropUrl || result?.Poster || result?.posterUrl;
   const posterUri = result?.Poster || result?.posterUrl || result?.backdropUrl;
+
+  const landscapeArtItem = useMemo(
+    () =>
+      tmdbId
+        ? { tmdbId, mediaType, backdropUrl: fallbackBackdropUri, title }
+        : null,
+    [tmdbId, mediaType, fallbackBackdropUri, title],
+  );
+  const landscapeArt = useTvLandscapeArt(landscapeArtItem);
+  const backdropUri = landscapeArt.backdropUrl || fallbackBackdropUri;
+  const titleLogoUrl = result?.titleLogoUrl || landscapeArt.titleLogoUrl || null;
+  const titleLogoAspectRatio = landscapeArt.titleLogoAspectRatio || 3.2;
 
   const existingDownload = getForMedia({ imdbId, tmdbId });
 
@@ -126,13 +175,14 @@ export function TvDetailScreen({
     if (mediaType === 'movie' && title && title !== 'Untitled') {
       setStreamsLoading(true);
       setShowDeadStreams(false);
+      setQualityFilter('All');
       searchMovieTorrents({ title, originalTitle, year, imdbId })
         .then((res) => {
           if (!cancelled) {
             const list = res || [];
             setStreams(list);
             setStreamsLoading(false);
-            const best = list.find((s) => !isDeadOrArchiveStream(s)) || list[0];
+            const best = pickBestHealthyStream(list);
             if (best?.magnetUrl && best.seeders > 0) {
               fetch(
                 `http://127.0.0.1:8899/preload?magnet=${encodeURIComponent(best.magnetUrl)}`,
@@ -154,9 +204,9 @@ export function TvDetailScreen({
     let cancelled = false;
     if (mediaType === 'tv' && tmdbId && selectedSeasonNum != null) {
       setEpisodesLoading(true);
-      setShowSeasonPacksDrawer(false);
       setShowDeadSeasonPacks(false);
       setShowDeadEpisodeSwarms({});
+      setExpandedEpisodeNum(null);
       fetchSeasonEpisodes(tmdbId, selectedSeasonNum)
         .then((eps) => {
           if (!cancelled) {
@@ -225,46 +275,103 @@ export function TvDetailScreen({
     async (streamItem, key = 'best') => {
       if (!streamItem?.magnetUrl || launchingKey) return;
       setLaunchingKey(key);
+      setPlayStatus('Fetching English subtitles…');
       try {
-        await launchStream({
-          magnetUrl: streamItem.magnetUrl,
-          title: streamItem.name,
-          mediaTitle: title,
-          originalTitle,
-          year,
-          tmdbId,
-          fileIdx: streamItem.fileIdx,
-          imdbId,
-        });
+        const subTimer = setTimeout(() => {
+          setPlayStatus('Opening in MPV…');
+        }, 1200);
+        try {
+          await launchStream({
+            magnetUrl: streamItem.magnetUrl,
+            title: streamItem.name,
+            mediaTitle: title,
+            originalTitle,
+            year,
+            tmdbId,
+            fileIdx: streamItem.fileIdx,
+            imdbId,
+          });
+        } finally {
+          clearTimeout(subTimer);
+        }
       } finally {
         setLaunchingKey(null);
+        setPlayStatus(null);
       }
     },
     [launchingKey, title, originalTitle, year, tmdbId, imdbId],
   );
 
+  const handlePrimaryMoviePlay = useCallback(async () => {
+    if (existingDownload?.state === 'completed') {
+      playDownloaded(existingDownload);
+      return;
+    }
+    const best = pickBestHealthyStream(streams);
+    if (best) {
+      await handleLaunchMovieStream(best, 'best');
+      return;
+    }
+    if (streamsLoading) {
+      setPlayStatus('Finding best source…');
+      return;
+    }
+    setPlayStatus('Finding best source…');
+    try {
+      const found = await searchMovieTorrents({ title, originalTitle, year, imdbId });
+      setStreams(found || []);
+      const picked = pickBestHealthyStream(found || []);
+      if (picked) {
+        await handleLaunchMovieStream(picked, 'best');
+      } else {
+        setPlayStatus(null);
+        toastiva.info('No playable sources found yet.');
+      }
+    } catch {
+      setPlayStatus(null);
+      toastiva.info('Unable to search sources right now.');
+    }
+  }, [
+    existingDownload,
+    playDownloaded,
+    streams,
+    streamsLoading,
+    handleLaunchMovieStream,
+    title,
+    originalTitle,
+    year,
+    imdbId,
+  ]);
+
   const handlePlayEpisode = useCallback(
     async (ep) => {
       const epNum = ep.episodeNumber;
+      const epTitle = `${title} S${String(selectedSeasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`;
       const existing = episodeSwarms[epNum];
       if (existing && existing.length > 0) {
-        const best = existing.find((s) => !isDeadOrArchiveStream(s)) || existing[0];
-        await launchStream({
-          magnetUrl: best.magnetUrl,
-          title: best.name,
-          mediaTitle: `${title} S${String(selectedSeasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`,
-          originalTitle,
-          year,
-          tmdbId,
-          fileIdx: best.fileIdx,
-          imdbId,
-          season: selectedSeasonNum,
-          episode: epNum,
-        });
+        const best = pickBestHealthyStream(existing);
+        setPlayStatus('Fetching English subtitles & opening in MPV…');
+        try {
+          await launchStream({
+            magnetUrl: best.magnetUrl,
+            title: best.name,
+            mediaTitle: epTitle,
+            originalTitle,
+            year,
+            tmdbId,
+            fileIdx: best.fileIdx,
+            imdbId,
+            season: selectedSeasonNum,
+            episode: epNum,
+          });
+        } finally {
+          setPlayStatus(null);
+        }
         return;
       }
 
       setLoadingEpisodeNum(epNum);
+      setPlayStatus('Finding best source…');
       try {
         const found = await searchEpisodeTorrents({
           seriesTitle: title,
@@ -275,11 +382,12 @@ export function TvDetailScreen({
         });
         setEpisodeSwarms((prev) => ({ ...prev, [epNum]: found || [] }));
         if (found && found.length > 0) {
-          const best = found.find((s) => !isDeadOrArchiveStream(s)) || found[0];
+          const best = pickBestHealthyStream(found);
+          setPlayStatus('Fetching English subtitles & opening in MPV…');
           await launchStream({
             magnetUrl: best.magnetUrl,
             title: best.name,
-            mediaTitle: `${title} S${String(selectedSeasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`,
+            mediaTitle: epTitle,
             originalTitle,
             year,
             tmdbId,
@@ -293,6 +401,7 @@ export function TvDetailScreen({
         }
       } finally {
         setLoadingEpisodeNum(null);
+        setPlayStatus(null);
       }
     },
     [episodeSwarms, title, selectedSeasonNum, originalTitle, year, tmdbId, imdbId],
@@ -328,16 +437,16 @@ export function TvDetailScreen({
   if (loading && !result) {
     return (
       <View style={styles.centerStage}>
-        <ActivityIndicator size="large" color={GOLD_ACCENT} />
-        <Text style={styles.loadingText}>Loading 10-foot cinema dossier...</Text>
+        <ActivityIndicator size="large" color={TV_COLORS.gold} />
+        <Text style={styles.loadingText}>Loading cinema dossier…</Text>
         <TvFocusable
           hasTVPreferredFocus={true}
           onPress={onBack}
           borderRadius={999}
-          style={[styles.secondaryBtn, { marginTop: 14 }]}
+          style={[styles.secondaryActionPill, { marginTop: 18 }]}
           accessibilityLabel="Back"
         >
-          <Text style={styles.secondaryBtnText}>Back</Text>
+          <Text style={styles.secondaryActionText}>Back</Text>
         </TvFocusable>
       </View>
     );
@@ -347,19 +456,26 @@ export function TvDetailScreen({
     return (
       <View style={styles.centerStage}>
         <Text style={styles.loadingText}>Unable to load title details.</Text>
-        <View style={{ flexDirection: 'row', gap: 12, marginTop: 14 }}>
+        <View style={{ flexDirection: 'row', gap: 14, marginTop: 18 }}>
           {onRetry ? (
             <TvFocusable
               hasTVPreferredFocus={true}
               onPress={onRetry}
               borderRadius={999}
-              style={styles.primaryBtn}
+              style={styles.primaryActionWrap}
             >
-              <Text style={styles.primaryBtnText}>Retry</Text>
+              <LinearGradient
+                colors={TV_GRADIENTS.selection}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+                style={styles.primaryActionGradient}
+              >
+                <Text style={styles.primaryActionText}>Retry</Text>
+              </LinearGradient>
             </TvFocusable>
           ) : null}
-          <TvFocusable onPress={onBack} borderRadius={999} style={styles.secondaryBtn}>
-            <Text style={styles.secondaryBtnText}>Back</Text>
+          <TvFocusable onPress={onBack} borderRadius={999} style={styles.secondaryActionPill}>
+            <Text style={styles.secondaryActionText}>Back</Text>
           </TvFocusable>
         </View>
       </View>
@@ -370,15 +486,21 @@ export function TvDetailScreen({
 
   const healthyStreams = streams.filter((s) => !isDeadOrArchiveStream(s));
   const hiddenDeadStreamsCount = streams.length - healthyStreams.length;
-  const visibleStreams =
+  const baseModalStreams =
     showDeadStreams || !healthyStreams.length ? streams : healthyStreams;
-  const topStream = healthyStreams[0] || streams[0] || null;
+  const modalFilteredStreams = baseModalStreams.filter((s) =>
+    matchesQualityFilter(s, qualityFilter),
+  );
+  const topStream = pickBestHealthyStream(streams);
 
   const healthySeasonPacks = seasonPacks.filter((p) => !isDeadOrArchiveStream(p));
   const hiddenDeadPacksCount = seasonPacks.length - healthySeasonPacks.length;
-  const visibleSeasonPacks =
+  const baseModalPacks =
     showDeadSeasonPacks || !healthySeasonPacks.length ? seasonPacks : healthySeasonPacks;
-  const topSeasonPack = healthySeasonPacks[0] || seasonPacks[0] || null;
+  const modalFilteredPacks = baseModalPacks.filter((p) =>
+    matchesQualityFilter(p, qualityFilter),
+  );
+
   const trailerCandidates =
     Array.isArray(result.trailerCandidates) && result.trailerCandidates.length > 0
       ? result.trailerCandidates
@@ -393,6 +515,7 @@ export function TvDetailScreen({
   const bestTrailer = bestTrailerUrl
     ? { url: bestTrailerUrl, type: result.trailerType || trailerCandidates[0]?.type || 'Trailer' }
     : null;
+
   const wlKey = watchlistEntryKey({ tmdbId, mediaType, title, year });
   const isSaved = Boolean(
     savedKeys &&
@@ -407,8 +530,6 @@ export function TvDetailScreen({
   const imdbScore = rawImdb && rawImdb !== 'N/A' ? String(rawImdb).split('/')[0] : null;
   const rawRt = omdb.rottenTomatoes || result.rottenTomatoes;
   const rtScore = rawRt && rawRt !== 'N/A' ? rawRt : null;
-  const rawMeta = omdb.metacritic || result.metacritic;
-  const metaScore = rawMeta && rawMeta !== 'N/A' ? rawMeta : null;
   const rawTmdb = result.rating || result.tmdbRating;
   const tmdbScore =
     rawTmdb && rawTmdb !== 'N/A'
@@ -419,13 +540,31 @@ export function TvDetailScreen({
 
   const runtimeLabel = formatRuntime(result.runtimeMinutes, mediaType);
   const nextEpLabel = formatNextEpisodeLabel(result.nextEpisode);
+  const languageLabel =
+    result.Language && result.Language !== 'N/A'
+      ? String(result.Language).split(',')[0].trim()
+      : result.originalLanguage
+        ? String(result.originalLanguage).toUpperCase()
+        : null;
   const genresLabel = Array.isArray(result.genres)
-    ? result.genres.join(' · ')
+    ? result.genres.slice(0, 3).join(', ')
     : result.genres && result.genres !== 'N/A'
       ? result.genres
       : result.Genre && result.Genre !== 'N/A'
         ? result.Genre
-        : '';
+        : null;
+
+  const metadataLine = [
+    year || null,
+    runtimeLabel || null,
+    imdbScore ? `IMDb ${imdbScore}` : tmdbScore ? `★ ${tmdbScore}` : null,
+    rtScore ? `RT ${rtScore}` : null,
+    languageLabel || null,
+    genresLabel || null,
+    nextEpLabel || null,
+  ]
+    .filter(Boolean)
+    .join('  ·  ');
 
   const synopsisText =
     (result.synopsis && result.synopsis !== 'No synopsis available.' ? result.synopsis : null) ||
@@ -439,8 +578,9 @@ export function TvDetailScreen({
     ...(result.castPersons || result.starringPersons || result.cast || []),
   ].slice(0, 18);
 
-  // Where to Watch countries & streaming services
   const watchRows = Array.isArray(result.rows) ? result.rows : [];
+  const sourceCount = mediaType === 'movie' ? streams.length : seasonPacks.length;
+  const activeModalSources = mediaType === 'movie' ? modalFilteredStreams : modalFilteredPacks;
 
   return (
     <ScrollView
@@ -448,243 +588,202 @@ export function TvDetailScreen({
       contentContainerStyle={styles.scrollContent}
       showsVerticalScrollIndicator={false}
     >
-      {/* Top 16:9 Backdrop Stage */}
+      {/* Full-Bleed Cinematic Hero Stage */}
       <View style={styles.heroStage}>
         {backdropUri ? (
           <ExpoImage
             source={{ uri: backdropUri }}
             style={styles.backdropImg}
             contentFit="cover"
-            transition={300}
+            cachePolicy="memory-disk"
+            transition={250}
           />
         ) : null}
 
         <LinearGradient
-          colors={['#040301', 'rgba(4,3,1,0.92)', 'rgba(4,3,1,0.45)', 'transparent']}
-          locations={[0, 0.42, 0.78, 1]}
+          colors={TV_GRADIENTS.heroScrimLeft}
+          locations={[0, 0.4, 0.72, 1]}
           start={{ x: 0, y: 0.5 }}
           end={{ x: 1, y: 0.5 }}
           style={StyleSheet.absoluteFill}
         />
         <LinearGradient
-          colors={['rgba(4,3,1,0.5)', 'transparent', 'rgba(4,3,1,0.94)', '#040301']}
-          locations={[0, 0.25, 0.84, 1]}
+          colors={TV_GRADIENTS.heroScrimBottom}
+          locations={[0, 0.35, 0.8, 1]}
           style={StyleSheet.absoluteFill}
         />
 
-        {/* Back Action */}
+        {/* Subtle Top Back Button */}
         <View style={styles.topBar}>
           <TvFocusable
             appearance="text"
             onPress={onBack}
-            scaleOnFocus={1.04}
-            borderRadius={6}
+            scaleOnFocus={TV_FOCUS.scaleSmall}
+            borderRadius={999}
             style={styles.backBtn}
             accessibilityLabel="Back"
           >
             {({ focused }) => (
-              <Text style={[styles.backBtnText, focused && styles.textBtnFocused]}>Back</Text>
+              <Text style={[styles.backBtnText, focused && styles.textFocused]}>← Back</Text>
             )}
           </TvFocusable>
         </View>
 
-        {/* Main Detail Header Content */}
-        <View style={styles.heroBody}>
-          {/* Left Poster */}
-          <View style={styles.posterColumn}>
-            <MediaArtwork
-              uri={posterUri}
-              title={title}
-              variant="poster"
-              style={styles.posterThumb}
+        {/* Hero Editorial Column */}
+        <View style={styles.heroContent}>
+          {titleLogoUrl ? (
+            <ExpoImage
+              source={{ uri: titleLogoUrl }}
+              style={[
+                styles.titleLogo,
+                {
+                  width: Math.min(380, Math.max(210, Math.round(78 * titleLogoAspectRatio))),
+                },
+              ]}
+              contentFit="contain"
+              contentPosition="left bottom"
+              cachePolicy="memory-disk"
+              transition={200}
             />
-          </View>
-
-          {/* Right Editorial Metadata & Actions */}
-          <View style={styles.infoColumn}>
+          ) : (
             <Text numberOfLines={2} style={styles.titleText}>
               {title}
             </Text>
+          )}
 
-            {/* Inline Metadata & Scores Line — no colored chips */}
-            <Text numberOfLines={2} style={styles.metaDot}>
-              {[
-                imdbScore ? `IMDb ${imdbScore}` : tmdbScore ? `TMDb ${tmdbScore}` : null,
-                rtScore ? `RT ${rtScore}` : null,
-                metaScore ? `Metacritic ${metaScore}` : null,
-                year || null,
-                runtimeLabel || null,
-                result.Rated && result.Rated !== 'N/A' ? result.Rated : null,
-                nextEpLabel || null,
-              ]
-                .filter(Boolean)
-                .join('  ·  ')}
+          {metadataLine ? (
+            <Text numberOfLines={2} style={styles.metaLine}>
+              {metadataLine}
             </Text>
+          ) : null}
 
-            {genresLabel ? <Text style={styles.genresLine}>{genresLabel}</Text> : null}
+          {synopsisText ? (
+            <Text numberOfLines={3} style={styles.overviewText}>
+              {synopsisText}
+            </Text>
+          ) : null}
 
-            {/* Synopsis */}
-            {synopsisText ? (
-              <Text numberOfLines={3} style={styles.plotText}>
-                {synopsisText}
-              </Text>
-            ) : null}
-
-            {/* Awards Summary Text */}
-            {result.Awards && result.Awards !== 'N/A' ? (
-              <Text numberOfLines={1} style={styles.awardsBannerText}>
-                {result.Awards}
-              </Text>
-            ) : null}
-
-            {/* 10-Foot Borderless Text Action Row */}
-            <View style={styles.actionRow}>
-              {mediaType === 'movie' ? (
-                <TvFocusable
-                  appearance="text"
-                  hasTVPreferredFocus={true}
-                  onPress={() => {
-                    if (existingDownload?.state === 'completed') {
-                      playDownloaded(existingDownload);
-                    } else if (topStream) {
-                      handleLaunchMovieStream(topStream, 'best');
-                    } else {
-                      setShowAllStreams(true);
-                    }
-                  }}
-                  scaleOnFocus={1.04}
-                  borderRadius={8}
-                  style={styles.primaryBtn}
-                  accessibilityLabel="Play movie now"
-                >
-                  {({ focused }) => (
-                    <Text style={[styles.primaryBtnText, focused && styles.textBtnFocused]}>
-                      {existingDownload?.state === 'completed'
-                        ? 'Play Offline'
-                        : topStream
-                          ? `Play ${topStream.attributes?.resolution || '1080p'}`
-                          : streamsLoading
-                            ? 'Searching...'
-                            : 'Browse Streams'}
-                    </Text>
-                  )}
-                </TvFocusable>
-              ) : (
-                <TvFocusable
-                  appearance="text"
-                  hasTVPreferredFocus={true}
-                  onPress={() => {
-                    if (episodes.length > 0) {
-                      handlePlayEpisode(episodes[0]);
-                    }
-                  }}
-                  scaleOnFocus={1.04}
-                  borderRadius={8}
-                  style={styles.primaryBtn}
-                  accessibilityLabel={`Play Season ${selectedSeasonNum} Episode 1`}
-                >
-                  {({ focused }) => (
-                    <Text style={[styles.primaryBtnText, focused && styles.textBtnFocused]}>
-                      Play S{String(selectedSeasonNum).padStart(2, '0')}E01
-                    </Text>
-                  )}
-                </TvFocusable>
-              )}
-
-              {mediaType === 'movie' && streams.length > 0 ? (
-                <TvFocusable
-                  appearance="text"
-                  onPress={() => setShowAllStreams((prev) => !prev)}
-                  scaleOnFocus={1.04}
-                  borderRadius={8}
-                  style={styles.secondaryBtn}
-                >
-                  {({ focused }) => (
-                    <Text style={[styles.secondaryBtnText, focused && styles.textBtnFocused]}>
-                      {showAllStreams ? 'Hide Releases' : `Releases (${streams.length})`}
-                    </Text>
-                  )}
-                </TvFocusable>
-              ) : null}
-
-              {mediaType === 'movie' && topStream && !existingDownload ? (
-                <TvFocusable
-                  appearance="text"
-                  onPress={() =>
-                    startDownload({
-                      magnet: topStream.magnetUrl,
-                      infoHash: topStream.infoHash,
-                      fileIdx: topStream.fileIdx,
-                      title,
-                      releaseName: topStream.name,
-                      mediaType: 'movie',
-                      tmdbId,
-                      imdbId,
-                      year,
-                      posterUrl: posterUri,
-                      quality: topStream.attributes?.resolution || '1080p',
-                    })
-                  }
-                  scaleOnFocus={1.04}
-                  borderRadius={8}
-                  style={styles.secondaryBtn}
-                >
-                  {({ focused }) => (
-                    <Text style={[styles.secondaryBtnText, focused && styles.textBtnFocused]}>
-                      Download
-                    </Text>
-                  )}
-                </TvFocusable>
-              ) : null}
-
-              {bestTrailer ? (
-                <TvFocusable
-                  appearance="text"
-                  onPress={() => setTrailerOpen(true)}
-                  scaleOnFocus={1.04}
-                  borderRadius={8}
-                  style={styles.secondaryBtn}
-                >
-                  {({ focused }) => (
-                    <Text style={[styles.secondaryBtnText, focused && styles.textBtnFocused]}>
-                      Trailer
-                    </Text>
-                  )}
-                </TvFocusable>
-              ) : null}
-
-              <TvFocusable
-                appearance="text"
-                onPress={() =>
-                  onToggleWatchlist?.({
-                    tmdbId,
-                    imdbId,
-                    mediaType,
-                    title,
-                    year,
-                    posterUrl: posterUri,
-                    backdropUrl: backdropUri,
-                    rating: imdbScore || tmdbScore,
-                  })
+          {/* 4 Crisp Primary Remote Actions */}
+          <View style={styles.actionRow}>
+            {/* 1. Play (Gold Gradient Primary CTA -> Direct MPV) */}
+            <TvFocusable
+              appearance="pill"
+              hasTVPreferredFocus={true}
+              onPress={() => {
+                if (mediaType === 'movie') {
+                  handlePrimaryMoviePlay();
+                } else if (episodes.length > 0) {
+                  handlePlayEpisode(episodes[0]);
                 }
-                scaleOnFocus={1.04}
-                borderRadius={8}
-                style={styles.secondaryBtn}
+              }}
+              scaleOnFocus={TV_FOCUS.scaleSmall}
+              borderRadius={999}
+              focusBorderColor={TV_FOCUS.goldRingColor}
+              focusGlow={TV_FOCUS.goldGlow}
+              style={styles.primaryActionWrap}
+              accessibilityLabel={
+                mediaType === 'movie'
+                  ? 'Play in MPV'
+                  : `Play Season ${selectedSeasonNum} Episode 1 in MPV`
+              }
+            >
+              <LinearGradient
+                colors={TV_GRADIENTS.selection}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+                style={styles.primaryActionGradient}
               >
-                {({ focused }) => (
-                  <Text
-                    style={[
-                      styles.secondaryBtnText,
-                      isSaved && { color: GOLD_ACCENT },
-                      focused && styles.textBtnFocused,
-                    ]}
-                  >
-                    {isSaved ? 'In Watchlist' : 'Add to Watchlist'}
-                  </Text>
-                )}
-              </TvFocusable>
-            </View>
+                <Text style={styles.primaryActionText}>
+                  {existingDownload?.state === 'completed'
+                    ? 'Play Offline'
+                    : mediaType === 'movie'
+                      ? topStream?.attributes?.resolution
+                        ? `Play · ${topStream.attributes.resolution}`
+                        : 'Play'
+                      : `Play S${String(selectedSeasonNum).padStart(2, '0')}E01`}
+                </Text>
+              </LinearGradient>
+            </TvFocusable>
+
+            {/* 2. Sources (Dedicated Source Picker Modal) */}
+            <TvFocusable
+              appearance="pill"
+              onPress={() => setSourcesModalOpen(true)}
+              scaleOnFocus={TV_FOCUS.scaleSmall}
+              borderRadius={999}
+              style={styles.secondaryActionPill}
+              accessibilityLabel="Open source picker"
+            >
+              {({ focused }) => (
+                <Text style={[styles.secondaryActionText, focused && styles.textFocused]}>
+                  {streamsLoading && sourceCount === 0
+                    ? 'Sources…'
+                    : sourceCount > 0
+                      ? `Sources (${sourceCount})`
+                      : 'Sources'}
+                </Text>
+              )}
+            </TvFocusable>
+
+            {/* 3. Trailer */}
+            <TvFocusable
+              appearance="pill"
+              disabled={!bestTrailer}
+              onPress={() => {
+                if (bestTrailer) setTrailerOpen(true);
+              }}
+              scaleOnFocus={TV_FOCUS.scaleSmall}
+              borderRadius={999}
+              style={[styles.secondaryActionPill, !bestTrailer && styles.actionDisabled]}
+              accessibilityLabel="Watch trailer"
+            >
+              {({ focused }) => (
+                <Text style={[styles.secondaryActionText, focused && styles.textFocused]}>
+                  Trailer
+                </Text>
+              )}
+            </TvFocusable>
+
+            {/* 4. + Watchlist / In Watchlist */}
+            <TvFocusable
+              appearance="pill"
+              onPress={() =>
+                onToggleWatchlist?.({
+                  tmdbId,
+                  imdbId,
+                  mediaType,
+                  title,
+                  year,
+                  posterUrl: posterUri,
+                  backdropUrl: backdropUri,
+                  rating: imdbScore || tmdbScore,
+                })
+              }
+              scaleOnFocus={TV_FOCUS.scaleSmall}
+              borderRadius={999}
+              style={[styles.secondaryActionPill, isSaved && styles.watchlistSavedPill]}
+              accessibilityLabel={isSaved ? 'Remove from Watchlist' : 'Add to Watchlist'}
+            >
+              {({ focused }) => (
+                <Text
+                  style={[
+                    styles.secondaryActionText,
+                    isSaved && styles.watchlistSavedText,
+                    focused && styles.textFocused,
+                  ]}
+                >
+                  {isSaved ? 'In Watchlist' : '+ Watchlist'}
+                </Text>
+              )}
+            </TvFocusable>
           </View>
+
+          {playStatus ? (
+            <View style={styles.statusRow}>
+              <ActivityIndicator size="small" color={TV_COLORS.gold} />
+              <Text style={styles.statusText}>{playStatus}</Text>
+            </View>
+          ) : null}
         </View>
       </View>
 
@@ -693,7 +792,7 @@ export function TvDetailScreen({
         <View style={styles.downloadBanner}>
           <View style={{ flex: 1 }}>
             <Text style={styles.downloadTitle}>
-              Offline Storage: {existingDownload.state.toUpperCase()} ·{' '}
+              Offline Download: {existingDownload.state.toUpperCase()} ·{' '}
               {Math.round((existingDownload.progress || 0) * 100)}% (
               {formatBytes(existingDownload.downloadedBytes || 0)} /{' '}
               {formatBytes(existingDownload.totalBytes || 0)})
@@ -712,7 +811,7 @@ export function TvDetailScreen({
               style={styles.smallGoldBtn}
             >
               {({ focused }) => (
-                <Text style={[styles.smallGoldBtnText, focused && styles.textBtnFocused]}>
+                <Text style={[styles.smallGoldBtnText, focused && styles.textFocused]}>
                   Play File
                 </Text>
               )}
@@ -725,7 +824,7 @@ export function TvDetailScreen({
                 style={styles.smallOutlineBtn}
               >
                 {({ focused }) => (
-                  <Text style={[styles.smallOutlineBtnText, focused && styles.textBtnFocused]}>
+                  <Text style={[styles.smallOutlineBtnText, focused && styles.textFocused]}>
                     Pause
                   </Text>
                 )}
@@ -738,7 +837,7 @@ export function TvDetailScreen({
                 style={styles.smallOutlineBtn}
               >
                 {({ focused }) => (
-                  <Text style={[styles.smallOutlineBtnText, focused && styles.textBtnFocused]}>
+                  <Text style={[styles.smallOutlineBtnText, focused && styles.textFocused]}>
                     Resume
                   </Text>
                 )}
@@ -755,7 +854,7 @@ export function TvDetailScreen({
                   style={[
                     styles.smallOutlineBtnText,
                     { color: '#FF6961' },
-                    focused && styles.textBtnFocused,
+                    focused && styles.textFocused,
                   ]}
                 >
                   Delete
@@ -766,266 +865,11 @@ export function TvDetailScreen({
         </View>
       ) : null}
 
-      {/* Where to Watch Streaming Availability */}
-      {watchRows.length > 0 ? (
-        <View style={styles.sectionBlock}>
-          <Text style={styles.sectionTitle}>Where to Watch</Text>
-          <View style={styles.providerPillsRow}>
-            {watchRows.slice(0, 16).map((row) => {
-              const services = serviceLabelsForRow(row);
-              const servicesLabel = services.length > 0 ? services.join(', ') : 'Streaming';
-              return (
-                <View key={row.code} style={styles.providerPill}>
-                  <Text style={styles.providerCountryText}>
-                    {row.country}{' '}
-                    <Text style={styles.providerServicesText}>· {servicesLabel}</Text>
-                  </Text>
-                </View>
-              );
-            })}
-          </View>
-        </View>
-      ) : null}
-
-      {/* Movie All Peer Releases Drawer */}
-      {mediaType === 'movie' && showAllStreams && streams.length > 0 ? (
-        <View style={styles.sectionBlock}>
-          <Text style={styles.sectionTitle}>Releases</Text>
-          <View style={styles.releasesList}>
-            {visibleStreams.slice(0, 18).map((rel, idx) => (
-              <View key={`${rel.infoHash || idx}`} style={styles.releaseRow}>
-                <View style={{ flex: 1, paddingRight: 12 }}>
-                  <Text numberOfLines={1} style={styles.releaseName}>
-                    {rel.name}
-                  </Text>
-                  <View style={styles.releaseMetaRow}>
-                    {rel.health?.badge ? (
-                      <Text
-                        style={[
-                          styles.healthBadgeText,
-                          { color: rel.health.color || GOLD_ACCENT },
-                        ]}
-                      >
-                        {rel.health.badge}
-                      </Text>
-                    ) : null}
-                    <Text numberOfLines={1} style={styles.releaseMeta}>
-                      {[
-                        rel.attributes?.resolution,
-                        rel.attributes?.codec,
-                        rel.attributes?.hdr,
-                        rel.attributes?.audioBadge?.text,
-                        rel.formattedSize || rel.sizeFormatted,
-                        `${rel.scrapeVerified ? '' : '~'}${rel.seeders} seeders`,
-                        rel.source,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </Text>
-                  </View>
-                </View>
-                <View style={{ flexDirection: 'row', gap: 12 }}>
-                  <TvFocusable
-                    appearance="text"
-                    onPress={() => handleLaunchMovieStream(rel, `rel-${idx}`)}
-                    borderRadius={6}
-                    style={styles.smallGoldBtn}
-                  >
-                    {({ focused }) => (
-                      <Text style={[styles.smallGoldBtnText, focused && styles.textBtnFocused]}>
-                        Play
-                      </Text>
-                    )}
-                  </TvFocusable>
-                  <TvFocusable
-                    appearance="text"
-                    onPress={() =>
-                      startDownload({
-                        magnet: rel.magnetUrl,
-                        infoHash: rel.infoHash,
-                        fileIdx: rel.fileIdx,
-                        title,
-                        releaseName: rel.name,
-                        mediaType: 'movie',
-                        tmdbId,
-                        imdbId,
-                        year,
-                        posterUrl: posterUri,
-                        quality: rel.attributes?.resolution || '',
-                      })
-                    }
-                    borderRadius={6}
-                    style={styles.smallOutlineBtn}
-                  >
-                    {({ focused }) => (
-                      <Text style={[styles.smallOutlineBtnText, focused && styles.textBtnFocused]}>
-                        Download
-                      </Text>
-                    )}
-                  </TvFocusable>
-                </View>
-              </View>
-            ))}
-            {hiddenDeadStreamsCount > 0 && healthyStreams.length > 0 ? (
-              <View style={styles.toggleDeadRow}>
-                <TvFocusable
-                  appearance="text"
-                  onPress={() => setShowDeadStreams((prev) => !prev)}
-                  scaleOnFocus={1.03}
-                  borderRadius={6}
-                  style={styles.smallOutlineBtn}
-                  accessibilityLabel={
-                    showDeadStreams ? 'Hide dead and archive swarms' : 'Show all swarms'
-                  }
-                >
-                  {({ focused }) => (
-                    <Text style={[styles.smallOutlineBtnText, focused && styles.textBtnFocused]}>
-                      {showDeadStreams
-                        ? 'Hide dead / archive swarms'
-                        : `Show ${hiddenDeadStreamsCount} dead / archive swarm${hiddenDeadStreamsCount === 1 ? '' : 's'}`}
-                    </Text>
-                  )}
-                </TvFocusable>
-              </View>
-            ) : null}
-          </View>
-        </View>
-      ) : null}
-
-      {/* TV Series Interactive Season & Episode Browser */}
+      {/* TV Series Seasons & Episodes */}
       {mediaType === 'tv' && seasons.length > 0 ? (
         <View style={styles.sectionBlock}>
-          <View style={styles.seasonHeaderRow}>
-            <Text style={styles.sectionTitle}>Episodes</Text>
-            {topSeasonPack ? (
-              <View style={styles.seasonPackActions}>
-                <TvFocusable
-                  appearance="text"
-                  onPress={() =>
-                    launchStream({
-                      magnetUrl: topSeasonPack.magnetUrl,
-                      title: topSeasonPack.name,
-                      mediaTitle: `${title} Season ${selectedSeasonNum}`,
-                      originalTitle,
-                      year,
-                      tmdbId,
-                      fileIdx: 0,
-                      imdbId,
-                      season: selectedSeasonNum,
-                      episode: 1,
-                    })
-                  }
-                  borderRadius={6}
-                  style={styles.smallGoldBtn}
-                >
-                  {({ focused }) => (
-                    <Text style={[styles.smallGoldBtnText, focused && styles.textBtnFocused]}>
-                      {`Play Season ${selectedSeasonNum} Pack${topSeasonPack.health?.badge ? ` · ${topSeasonPack.health.badge}` : ''}`}
-                    </Text>
-                  )}
-                </TvFocusable>
-                {seasonPacks.length > 0 ? (
-                  <TvFocusable
-                    appearance="text"
-                    onPress={() => setShowSeasonPacksDrawer((prev) => !prev)}
-                    borderRadius={6}
-                    style={styles.smallOutlineBtn}
-                  >
-                    {({ focused }) => (
-                      <Text style={[styles.smallOutlineBtnText, focused && styles.textBtnFocused]}>
-                        {showSeasonPacksDrawer
-                          ? 'Hide Packs'
-                          : `Season Packs (${seasonPacks.length})`}
-                      </Text>
-                    )}
-                  </TvFocusable>
-                ) : null}
-              </View>
-            ) : null}
-          </View>
+          <Text style={styles.sectionTitle}>Episodes</Text>
 
-          {showSeasonPacksDrawer && seasonPacks.length > 0 ? (
-            <View style={styles.seasonPacksDrawer}>
-              {visibleSeasonPacks.slice(0, 10).map((pack, pIdx) => (
-                <View key={`${pack.infoHash || pIdx}`} style={styles.releaseRow}>
-                  <View style={{ flex: 1, paddingRight: 12 }}>
-                    <Text numberOfLines={1} style={styles.releaseName}>
-                      {pack.name}
-                    </Text>
-                    <View style={styles.releaseMetaRow}>
-                      {pack.health?.badge ? (
-                        <Text
-                          style={[
-                            styles.healthBadgeText,
-                            { color: pack.health.color || GOLD_ACCENT },
-                          ]}
-                        >
-                          {pack.health.badge}
-                        </Text>
-                      ) : null}
-                      <Text numberOfLines={1} style={styles.releaseMeta}>
-                        {[
-                          pack.attributes?.resolution,
-                          pack.attributes?.codec,
-                          pack.formattedSize || pack.sizeFormatted,
-                          `${pack.scrapeVerified ? '' : '~'}${pack.seeders} seeders`,
-                          pack.source,
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </Text>
-                    </View>
-                  </View>
-                  <TvFocusable
-                    appearance="text"
-                    onPress={() =>
-                      launchStream({
-                        magnetUrl: pack.magnetUrl,
-                        title: pack.name,
-                        mediaTitle: `${title} Season ${selectedSeasonNum}`,
-                        originalTitle,
-                        year,
-                        tmdbId,
-                        fileIdx: 0,
-                        imdbId,
-                        season: selectedSeasonNum,
-                        episode: 1,
-                      })
-                    }
-                    borderRadius={6}
-                    style={styles.smallGoldBtn}
-                  >
-                    {({ focused }) => (
-                      <Text style={[styles.smallGoldBtnText, focused && styles.textBtnFocused]}>
-                        Play
-                      </Text>
-                    )}
-                  </TvFocusable>
-                </View>
-              ))}
-              {hiddenDeadPacksCount > 0 && healthySeasonPacks.length > 0 ? (
-                <View style={styles.toggleDeadRow}>
-                  <TvFocusable
-                    appearance="text"
-                    onPress={() => setShowDeadSeasonPacks((prev) => !prev)}
-                    scaleOnFocus={1.03}
-                    borderRadius={6}
-                    style={styles.smallOutlineBtn}
-                  >
-                    {({ focused }) => (
-                      <Text style={[styles.smallOutlineBtnText, focused && styles.textBtnFocused]}>
-                        {showDeadSeasonPacks
-                          ? 'Hide dead / archive packs'
-                          : `Show ${hiddenDeadPacksCount} dead / archive pack${hiddenDeadPacksCount === 1 ? '' : 's'}`}
-                      </Text>
-                    )}
-                  </TvFocusable>
-                </View>
-              ) : null}
-            </View>
-          ) : null}
-
-          {/* Horizontal Season Selector Text Tabs */}
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
@@ -1038,7 +882,7 @@ export function TvDetailScreen({
                   key={s.seasonNumber}
                   appearance="text"
                   onPress={() => setSelectedSeasonNum(s.seasonNumber)}
-                  scaleOnFocus={1.04}
+                  scaleOnFocus={TV_FOCUS.scaleSmall}
                   borderRadius={6}
                   style={styles.seasonPill}
                 >
@@ -1048,7 +892,7 @@ export function TvDetailScreen({
                         style={[
                           styles.seasonPillText,
                           active && styles.seasonPillTextActive,
-                          focused && styles.textBtnFocused,
+                          focused && styles.textFocused,
                         ]}
                       >
                         {s.name || `Season ${s.seasonNumber}`}
@@ -1062,10 +906,9 @@ export function TvDetailScreen({
             })}
           </ScrollView>
 
-          {/* Episodes List */}
           {episodesLoading ? (
             <View style={{ paddingVertical: 20, alignItems: 'center' }}>
-              <ActivityIndicator size="small" color={GOLD_ACCENT} />
+              <ActivityIndicator size="small" color={TV_COLORS.gold} />
             </View>
           ) : (
             <View style={styles.episodesList}>
@@ -1099,11 +942,11 @@ export function TvDetailScreen({
                             ep.rating
                               ? `${ep.rating}`
                               : ep.voteAverage > 0
-                                ? `${ep.voteAverage.toFixed(1)}`
+                                ? `★ ${ep.voteAverage.toFixed(1)}`
                                 : null,
                           ]
                             .filter(Boolean)
-                            .join(' · ')}
+                            .join('  ·  ')}
                         </Text>
                         {ep.overview ? (
                           <Text numberOfLines={2} style={styles.episodeOverview}>
@@ -1116,13 +959,13 @@ export function TvDetailScreen({
                         <TvFocusable
                           appearance="text"
                           onPress={() => handlePlayEpisode(ep)}
-                          scaleOnFocus={1.04}
+                          scaleOnFocus={TV_FOCUS.scaleSmall}
                           borderRadius={6}
                           style={styles.smallGoldBtn}
                         >
                           {({ focused }) => (
-                            <Text style={[styles.smallGoldBtnText, focused && styles.textBtnFocused]}>
-                              {isEpLoading ? 'Loading...' : 'Play'}
+                            <Text style={[styles.smallGoldBtnText, focused && styles.textFocused]}>
+                              {isEpLoading ? 'Loading…' : 'Play'}
                             </Text>
                           )}
                         </TvFocusable>
@@ -1130,13 +973,13 @@ export function TvDetailScreen({
                         <TvFocusable
                           appearance="text"
                           onPress={() => handleBrowseEpisodeSources(ep)}
-                          scaleOnFocus={1.04}
+                          scaleOnFocus={TV_FOCUS.scaleSmall}
                           borderRadius={6}
                           style={styles.smallOutlineBtn}
                         >
                           {({ focused }) => (
                             <Text
-                              style={[styles.smallOutlineBtnText, focused && styles.textBtnFocused]}
+                              style={[styles.smallOutlineBtnText, focused && styles.textFocused]}
                             >
                               {isEpExpanded ? 'Hide' : 'Sources'}
                             </Text>
@@ -1145,7 +988,6 @@ export function TvDetailScreen({
                       </View>
                     </View>
 
-                    {/* Expanded Episode Swarm Releases */}
                     {isEpExpanded && epSwarms.length > 0
                       ? (() => {
                           const healthyEp = epSwarms.filter((s) => !isDeadOrArchiveStream(s));
@@ -1167,7 +1009,7 @@ export function TvDetailScreen({
                                         <Text
                                           style={[
                                             styles.healthBadgeText,
-                                            { color: rel.health.color || GOLD_ACCENT },
+                                            { color: rel.health.color || TV_COLORS.gold },
                                           ]}
                                         >
                                           {rel.health.badge}
@@ -1184,7 +1026,7 @@ export function TvDetailScreen({
                                           rel.source,
                                         ]
                                           .filter(Boolean)
-                                          .join(' · ')}
+                                          .join('  ·  ')}
                                       </Text>
                                     </View>
                                   </View>
@@ -1212,10 +1054,10 @@ export function TvDetailScreen({
                                         <Text
                                           style={[
                                             styles.smallGoldBtnText,
-                                            focused && styles.textBtnFocused,
+                                            focused && styles.textFocused,
                                           ]}
                                         >
-                                          Stream
+                                          Play MPV
                                         </Text>
                                       )}
                                     </TvFocusable>
@@ -1244,7 +1086,7 @@ export function TvDetailScreen({
                                         <Text
                                           style={[
                                             styles.smallOutlineBtnText,
-                                            focused && styles.textBtnFocused,
+                                            focused && styles.textFocused,
                                           ]}
                                         >
                                           Download
@@ -1272,7 +1114,7 @@ export function TvDetailScreen({
                                       <Text
                                         style={[
                                           styles.smallOutlineBtnText,
-                                          focused && styles.textBtnFocused,
+                                          focused && styles.textFocused,
                                         ]}
                                       >
                                         {showAllForEp
@@ -1295,7 +1137,28 @@ export function TvDetailScreen({
         </View>
       ) : null}
 
-      {/* Cast & Crew Swimlane */}
+      {/* Where to Watch Availability */}
+      {watchRows.length > 0 ? (
+        <View style={styles.sectionBlock}>
+          <Text style={styles.sectionTitle}>Where to Watch</Text>
+          <View style={styles.providerPillsRow}>
+            {watchRows.slice(0, 12).map((row) => {
+              const services = serviceLabelsForRow(row);
+              const servicesLabel = services.length > 0 ? services.join(', ') : 'Streaming';
+              return (
+                <View key={row.code} style={styles.providerPill}>
+                  <Text style={styles.providerCountryText}>
+                    {row.country}{' '}
+                    <Text style={styles.providerServicesText}>· {servicesLabel}</Text>
+                  </Text>
+                </View>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+
+      {/* Cast Row */}
       {castList.length > 0 ? (
         <View style={styles.sectionBlock}>
           <Text style={styles.sectionTitle}>Cast</Text>
@@ -1309,8 +1172,8 @@ export function TvDetailScreen({
                 key={`${person.id || person.name}-${idx}`}
                 appearance="text"
                 onPress={() => onSelectPerson?.(person)}
-                scaleOnFocus={1.04}
-                borderRadius={10}
+                scaleOnFocus={TV_FOCUS.scaleSmall}
+                borderRadius={12}
                 style={styles.castCard}
               >
                 <View style={styles.castCardInner}>
@@ -1338,17 +1201,19 @@ export function TvDetailScreen({
         <TvContentRail
           title={franchiseName || 'Film Collection'}
           data={franchiseItems}
+          variant="landscape"
           savedKeys={savedKeys}
           onSelectItem={onSelectItem}
           onToggleWatchlist={onToggleWatchlist}
         />
       ) : null}
 
-      {/* Recommended & Similar Swimlanes */}
+      {/* Similar & Recommended Landscape Rails */}
       {recommendedItems.length > 0 ? (
         <TvContentRail
           title="Recommended Next"
           data={recommendedItems.slice(0, 20)}
+          variant="landscape"
           savedKeys={savedKeys}
           onSelectItem={onSelectItem}
           onToggleWatchlist={onToggleWatchlist}
@@ -1359,12 +1224,255 @@ export function TvDetailScreen({
         <TvContentRail
           title="More Like This"
           data={similarItems.slice(0, 20)}
+          variant="landscape"
           savedKeys={savedKeys}
           onSelectItem={onSelectItem}
           onToggleWatchlist={onToggleWatchlist}
         />
       ) : null}
 
+      {/* Dedicated Source Picker Modal */}
+      <Modal
+        visible={sourcesModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSourcesModalOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalPanel}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text numberOfLines={1} style={styles.modalTitle}>
+                  {mediaType === 'movie'
+                    ? `Sources · ${title}`
+                    : `Season ${selectedSeasonNum} Packs · ${title}`}
+                </Text>
+                <Text style={styles.modalSubtitle}>
+                  Select any source to launch directly in MPV with English subtitles
+                </Text>
+              </View>
+
+              <TvFocusable
+                appearance="pill"
+                onPress={() => setSourcesModalOpen(false)}
+                scaleOnFocus={TV_FOCUS.scaleSmall}
+                borderRadius={999}
+                style={styles.modalCloseBtn}
+                accessibilityLabel="Close sources"
+              >
+                {({ focused }) => (
+                  <Text style={[styles.secondaryActionText, focused && styles.textFocused]}>
+                    Close
+                  </Text>
+                )}
+              </TvFocusable>
+            </View>
+
+            {/* Quality Filter Pills */}
+            <View style={styles.qualityRow}>
+              {QUALITY_FILTERS.map((q, idx) => {
+                const active = qualityFilter === q;
+                return (
+                  <TvFocusable
+                    key={q}
+                    appearance="pill"
+                    hasTVPreferredFocus={idx === 0}
+                    onPress={() => setQualityFilter(q)}
+                    scaleOnFocus={TV_FOCUS.scaleSmall}
+                    borderRadius={999}
+                    style={[styles.qualityPill, active && styles.qualityPillActive]}
+                  >
+                    {({ focused }) => (
+                      <Text
+                        style={[
+                          styles.qualityPillText,
+                          active && styles.qualityPillTextActive,
+                          focused && styles.textFocused,
+                        ]}
+                      >
+                        {q}
+                      </Text>
+                    )}
+                  </TvFocusable>
+                );
+              })}
+            </View>
+
+            {/* Sources List */}
+            {streamsLoading && activeModalSources.length === 0 ? (
+              <View style={styles.modalEmpty}>
+                <ActivityIndicator size="large" color={TV_COLORS.gold} />
+                <Text style={styles.loadingText}>Searching peer swarms…</Text>
+              </View>
+            ) : activeModalSources.length === 0 ? (
+              <View style={styles.modalEmpty}>
+                <Text style={styles.loadingText}>
+                  No {qualityFilter === 'All' ? '' : `${qualityFilter} `}sources found.
+                </Text>
+              </View>
+            ) : (
+              <FlatList
+                data={activeModalSources.slice(0, 30)}
+                keyExtractor={(rel, idx) => `${rel.infoHash || rel.name || idx}-${idx}`}
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={styles.modalListContent}
+                renderItem={({ item: rel, index: idx }) => {
+                  const resBadge = rel.attributes?.resolution || 'HD';
+                  const tags = [
+                    rel.attributes?.hdr,
+                    rel.attributes?.audioBadge?.text,
+                    rel.attributes?.codec,
+                    rel.formattedSize || rel.sizeFormatted,
+                    `${rel.scrapeVerified ? '' : '~'}${rel.seeders} seeders`,
+                    rel.source,
+                  ]
+                    .filter(Boolean)
+                    .join('  ·  ');
+
+                  return (
+                    <View style={styles.modalSourceRowWrap}>
+                      <TvFocusable
+                        appearance="card"
+                        onPress={() => {
+                          setSourcesModalOpen(false);
+                          if (mediaType === 'movie') {
+                            handleLaunchMovieStream(rel, `modal-${idx}`);
+                          } else {
+                            launchStream({
+                              magnetUrl: rel.magnetUrl,
+                              title: rel.name,
+                              mediaTitle: `${title} Season ${selectedSeasonNum}`,
+                              originalTitle,
+                              year,
+                              tmdbId,
+                              fileIdx: 0,
+                              imdbId,
+                              season: selectedSeasonNum,
+                              episode: 1,
+                            });
+                          }
+                        }}
+                        scaleOnFocus={1.02}
+                        borderRadius={12}
+                        focusBorderColor={TV_FOCUS.goldRingColor}
+                        style={styles.modalSourceRow}
+                      >
+                        {({ focused }) => (
+                          <View style={styles.modalSourceInner}>
+                            <View style={styles.qualityBadgeBox}>
+                              <Text style={styles.qualityBadgeText}>{resBadge}</Text>
+                            </View>
+
+                            <View style={{ flex: 1 }}>
+                              <Text
+                                numberOfLines={1}
+                                style={[styles.releaseName, focused && styles.textFocused]}
+                              >
+                                {rel.name}
+                              </Text>
+                              <View style={styles.releaseMetaRow}>
+                                {rel.health?.badge ? (
+                                  <Text
+                                    style={[
+                                      styles.healthBadgeText,
+                                      { color: rel.health.color || TV_COLORS.gold },
+                                    ]}
+                                  >
+                                    {rel.health.badge}
+                                  </Text>
+                                ) : null}
+                                <Text numberOfLines={1} style={styles.releaseMeta}>
+                                  {tags}
+                                </Text>
+                              </View>
+                            </View>
+
+                            <Text style={[styles.playRowCta, focused && styles.textFocused]}>
+                              Play MPV
+                            </Text>
+                          </View>
+                        )}
+                      </TvFocusable>
+
+                      {mediaType === 'movie' ? (
+                        <TvFocusable
+                          appearance="pill"
+                          onPress={() => {
+                            startDownload({
+                              magnet: rel.magnetUrl,
+                              infoHash: rel.infoHash,
+                              fileIdx: rel.fileIdx,
+                              title,
+                              releaseName: rel.name,
+                              mediaType: 'movie',
+                              tmdbId,
+                              imdbId,
+                              year,
+                              posterUrl: posterUri,
+                              quality: resBadge,
+                            });
+                            toastiva.info('Download queued.');
+                          }}
+                          scaleOnFocus={TV_FOCUS.scaleSmall}
+                          borderRadius={999}
+                          style={styles.modalDlBtn}
+                        >
+                          {({ focused }) => (
+                            <Text style={[styles.smallOutlineBtnText, focused && styles.textFocused]}>
+                              Download
+                            </Text>
+                          )}
+                        </TvFocusable>
+                      ) : null}
+                    </View>
+                  );
+                }}
+                ListFooterComponent={
+                  mediaType === 'movie' && hiddenDeadStreamsCount > 0 && healthyStreams.length > 0 ? (
+                    <View style={styles.toggleDeadRow}>
+                      <TvFocusable
+                        appearance="text"
+                        onPress={() => setShowDeadStreams((prev) => !prev)}
+                        scaleOnFocus={1.03}
+                        borderRadius={6}
+                        style={styles.smallOutlineBtn}
+                      >
+                        {({ focused }) => (
+                          <Text style={[styles.smallOutlineBtnText, focused && styles.textFocused]}>
+                            {showDeadStreams
+                              ? 'Hide dead / archive swarms'
+                              : `Show ${hiddenDeadStreamsCount} dead / archive swarm${hiddenDeadStreamsCount === 1 ? '' : 's'}`}
+                          </Text>
+                        )}
+                      </TvFocusable>
+                    </View>
+                  ) : mediaType === 'tv' && hiddenDeadPacksCount > 0 && healthySeasonPacks.length > 0 ? (
+                    <View style={styles.toggleDeadRow}>
+                      <TvFocusable
+                        appearance="text"
+                        onPress={() => setShowDeadSeasonPacks((prev) => !prev)}
+                        scaleOnFocus={1.03}
+                        borderRadius={6}
+                        style={styles.smallOutlineBtn}
+                      >
+                        {({ focused }) => (
+                          <Text style={[styles.smallOutlineBtnText, focused && styles.textFocused]}>
+                            {showDeadSeasonPacks
+                              ? 'Hide dead / archive packs'
+                              : `Show ${hiddenDeadPacksCount} dead / archive pack${hiddenDeadPacksCount === 1 ? '' : 's'}`}
+                          </Text>
+                        )}
+                      </TvFocusable>
+                    </View>
+                  ) : null
+                }
+              />
+            )}
+          </View>
+        </View>
+      </Modal>
+
+      {/* Full-Screen Trailer Modal */}
       <TrailerModal
         visible={trailerOpen}
         onClose={() => setTrailerOpen(false)}
@@ -1380,41 +1488,40 @@ export function TvDetailScreen({
 
 const styles = StyleSheet.create({
   container: {
-    backgroundColor: '#040301',
+    backgroundColor: TV_COLORS.canvas,
     flex: 1,
   },
   scrollContent: {
-    paddingBottom: 64,
+    paddingBottom: 68,
   },
   centerStage: {
     alignItems: 'center',
-    backgroundColor: '#040301',
+    backgroundColor: TV_COLORS.canvas,
     flex: 1,
     justifyContent: 'center',
     padding: 32,
   },
   loadingText: {
-    color: '#E1DDD7',
+    color: TV_COLORS.textSecondary,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.body,
     marginTop: 12,
   },
   heroStage: {
-    minHeight: 330,
-    paddingBottom: 20,
+    justifyContent: 'space-between',
+    minHeight: 372,
+    paddingBottom: 28,
     paddingHorizontal: TV_SPACE.overscanX,
     paddingTop: 18,
     position: 'relative',
   },
   backdropImg: {
     ...StyleSheet.absoluteFillObject,
-    left: '20%',
   },
   topBar: {
     alignItems: 'center',
     flexDirection: 'row',
-    gap: 16,
-    marginBottom: 16,
+    marginBottom: 24,
     zIndex: 5,
   },
   backBtn: {
@@ -1425,249 +1532,174 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   backBtnText: {
-    color: GOLD_ACCENT,
+    color: TV_COLORS.gold,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.meta,
     fontWeight: '700',
   },
-  textBtnFocused: {
-    color: '#FFFFFF',
-    fontWeight: '800',
-  },
-  heroBody: {
-    flexDirection: 'row',
-    gap: 24,
+  heroContent: {
+    maxWidth: 640,
     zIndex: 5,
   },
-  posterColumn: {
-    backgroundColor: '#0E0C09',
-    borderRadius: 10,
-    elevation: 8,
-    height: 216,
-    overflow: 'hidden',
-    width: 144,
-  },
-  posterThumb: {
-    height: '100%',
-    width: '100%',
-  },
-  infoColumn: {
-    flex: 1,
-    justifyContent: 'center',
+  titleLogo: {
+    height: 82,
+    marginBottom: 14,
   },
   titleText: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.display,
-    fontSize: 30,
+    fontSize: TV_TYPE.hero,
     fontWeight: '800',
-    letterSpacing: -0.5,
-    lineHeight: 36,
-    marginBottom: 8,
+    lineHeight: 42,
+    marginBottom: 10,
   },
-  metaDot: {
-    color: '#D8D2C7',
+  metaLine: {
+    color: TV_COLORS.textSecondary,
     fontFamily: fonts.label,
     fontSize: TV_TYPE.meta,
     fontWeight: '600',
-    marginBottom: 8,
+    marginBottom: 10,
   },
-  genresLine: {
-    color: '#ABA59B',
-    fontFamily: fonts.label,
-    fontSize: TV_TYPE.meta,
-    fontWeight: '600',
-    marginBottom: 8,
-  },
-  plotText: {
-    color: '#C7C1B7',
+  overviewText: {
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.body,
     fontSize: TV_TYPE.body,
-    lineHeight: 22,
-    marginBottom: 10,
-    maxWidth: '94%',
-  },
-  awardsBannerText: {
-    color: GOLD_ACCENT,
-    fontFamily: fonts.label,
-    fontSize: TV_TYPE.meta,
-    fontWeight: '600',
-    marginBottom: 12,
+    lineHeight: 23,
+    marginBottom: 20,
+    opacity: 0.9,
   },
   actionRow: {
     alignItems: 'center',
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 18,
-    marginTop: 4,
+    gap: 12,
   },
-  primaryBtn: {
+  primaryActionWrap: {
+    borderRadius: 999,
+    minHeight: TV_SPACE.targetMin,
+    overflow: 'hidden',
+  },
+  primaryActionGradient: {
     alignItems: 'center',
+    borderRadius: 999,
     justifyContent: 'center',
     minHeight: TV_SPACE.targetMin,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingHorizontal: 26,
+    paddingVertical: 12,
   },
-  secondaryBtn: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: TV_SPACE.targetMin,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  primaryBtnText: {
-    color: '#F5EEE1',
+  primaryActionText: {
+    color: TV_COLORS.goldInk,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.button,
     fontWeight: '800',
   },
-  secondaryBtnText: {
-    color: '#D8D2C7',
+  secondaryActionPill: {
+    alignItems: 'center',
+    backgroundColor: TV_COLORS.glassPill,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderRadius: 999,
+    borderWidth: 1,
+    justifyContent: 'center',
+    minHeight: TV_SPACE.targetMin,
+    paddingHorizontal: 20,
+    paddingVertical: 11,
+  },
+  secondaryActionText: {
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.button,
     fontWeight: '700',
   },
-  downloadBanner: {
+  watchlistSavedPill: {
+    backgroundColor: TV_COLORS.goldSubtle,
+    borderColor: TV_COLORS.gold,
+  },
+  watchlistSavedText: {
+    color: TV_COLORS.goldLight,
+  },
+  actionDisabled: {
+    opacity: 0.4,
+  },
+  statusRow: {
     alignItems: 'center',
     flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 18,
+    gap: 10,
+    marginTop: 14,
+  },
+  statusText: {
+    color: TV_COLORS.goldLight,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '700',
+  },
+  textFocused: {
+    color: '#FFFFFF',
+    fontWeight: '800',
+  },
+  downloadBanner: {
+    alignItems: 'center',
+    backgroundColor: TV_COLORS.surface,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderRadius: 12,
+    borderWidth: 1,
+    flexDirection: 'row',
+    gap: 16,
+    marginBottom: 20,
     marginHorizontal: TV_SPACE.overscanX,
-    paddingVertical: 10,
+    paddingHorizontal: 20,
+    paddingVertical: 14,
   },
   downloadTitle: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.meta,
     fontWeight: '700',
   },
   downloadSub: {
-    color: GOLD_ACCENT,
+    color: TV_COLORS.gold,
     fontFamily: fonts.label,
-    fontSize: TV_TYPE.eyebrow,
-    marginTop: 2,
+    fontSize: TV_TYPE.meta,
+    marginTop: 4,
   },
   sectionBlock: {
-    marginBottom: 26,
+    marginBottom: 28,
     paddingHorizontal: TV_SPACE.overscanX,
   },
   sectionTitle: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.railTitle,
-    fontWeight: '700',
-    marginBottom: 12,
+    fontWeight: '800',
+    marginBottom: 14,
   },
   providerPillsRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 18,
-    marginTop: 4,
+    gap: 10,
   },
   providerPill: {
-    paddingVertical: 4,
+    backgroundColor: TV_COLORS.surface,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
   },
   providerCountryText: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.meta,
     fontWeight: '700',
   },
   providerServicesText: {
-    color: '#B5AFA4',
-    fontFamily: fonts.label,
-    fontSize: TV_TYPE.meta,
-    fontWeight: '600',
-  },
-  releasesList: {
-    gap: 10,
-  },
-  releaseRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingVertical: 8,
-  },
-  releaseName: {
-    color: '#F5EEE1',
-    fontFamily: fonts.heading,
-    fontSize: TV_TYPE.cardTitle,
-    fontWeight: '700',
-  },
-  releaseMeta: {
-    color: '#C7C1B7',
-    flexShrink: 1,
-    fontFamily: fonts.label,
-    fontSize: TV_TYPE.eyebrow,
-  },
-  releaseMetaRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 10,
-    marginTop: 4,
-  },
-  healthBadgeText: {
-    fontFamily: fonts.heading,
-    fontSize: TV_TYPE.eyebrow,
-    fontWeight: '800',
-    letterSpacing: 0.4,
-  },
-  seasonPackBadgeText: {
-    color: GOLD_ACCENT,
-    fontFamily: fonts.heading,
-    fontSize: TV_TYPE.eyebrow,
-    fontWeight: '800',
-    letterSpacing: 0.4,
-  },
-  toggleDeadRow: {
-    alignItems: 'flex-start',
-    marginTop: 6,
-  },
-  seasonPackActions: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: 12,
-  },
-  seasonPacksDrawer: {
-    gap: 10,
-    marginBottom: 14,
-  },
-  smallGoldBtn: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: TV_SPACE.chipMin,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  smallGoldBtnText: {
-    color: GOLD_ACCENT,
-    fontFamily: fonts.heading,
-    fontSize: TV_TYPE.meta,
-    fontWeight: '700',
-  },
-  smallOutlineBtn: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: TV_SPACE.chipMin,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  smallOutlineBtnText: {
-    color: '#D8D2C7',
-    fontFamily: fonts.heading,
-    fontSize: TV_TYPE.meta,
-    fontWeight: '700',
-  },
-  seasonHeaderRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 8,
+    color: TV_COLORS.textSecondary,
+    fontFamily: fonts.body,
+    fontWeight: '500',
   },
   seasonTabsRow: {
     alignItems: 'center',
-    gap: 14,
-    paddingBottom: 14,
+    gap: 16,
+    marginBottom: 16,
     paddingVertical: 4,
   },
   seasonPill: {
@@ -1678,18 +1710,18 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   seasonPillText: {
-    color: '#ABA59B',
-    fontFamily: fonts.heading,
+    color: TV_COLORS.textSecondary,
+    fontFamily: fonts.label,
     fontSize: TV_TYPE.meta,
-    fontWeight: '700',
+    fontWeight: '600',
   },
   seasonPillTextActive: {
-    color: GOLD_ACCENT,
+    color: TV_COLORS.gold,
     fontFamily: fonts.heading,
     fontWeight: '700',
   },
   activeUnderline: {
-    backgroundColor: GOLD_ACCENT,
+    backgroundColor: TV_COLORS.gold,
     borderRadius: 1,
     height: 2,
     marginTop: 4,
@@ -1699,20 +1731,22 @@ const styles = StyleSheet.create({
     gap: 14,
   },
   episodeBlock: {
-    overflow: 'hidden',
+    backgroundColor: TV_COLORS.surface,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 14,
   },
   episodeRow: {
     alignItems: 'center',
     flexDirection: 'row',
     gap: 16,
-    paddingVertical: 8,
   },
   episodeStillWrap: {
     borderRadius: 8,
-    height: 84,
+    height: 82,
     overflow: 'hidden',
-    position: 'relative',
-    width: 148,
+    width: 146,
   },
   episodeStill: {
     height: '100%',
@@ -1722,22 +1756,22 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   episodeTitle: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.body,
     fontWeight: '700',
   },
   episodeMeta: {
-    color: '#B5AFA4',
+    color: TV_COLORS.gold,
     fontFamily: fonts.label,
     fontSize: TV_TYPE.meta,
-    marginTop: 2,
+    marginTop: 4,
   },
   episodeOverview: {
-    color: '#C7C1B7',
+    color: TV_COLORS.textSecondary,
     fontFamily: fonts.body,
     fontSize: TV_TYPE.meta,
-    lineHeight: 20,
+    lineHeight: 19,
     marginTop: 4,
   },
   episodeActions: {
@@ -1746,50 +1780,251 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   epSourcesDrawer: {
-    gap: 8,
-    paddingVertical: 10,
+    borderTopColor: TV_COLORS.glassPillBorder,
+    borderTopWidth: 1,
+    gap: 10,
+    marginTop: 12,
+    paddingTop: 12,
   },
   epSourceItem: {
     alignItems: 'center',
     flexDirection: 'row',
     justifyContent: 'space-between',
+    paddingVertical: 6,
   },
   epSourceName: {
-    color: '#E6E1D7',
-    flex: 1,
+    color: TV_COLORS.textPrimary,
+    fontFamily: fonts.body,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '600',
+  },
+  smallGoldBtn: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: TV_SPACE.chipMin,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  smallGoldBtnText: {
+    color: TV_COLORS.gold,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '800',
+  },
+  smallOutlineBtn: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: TV_SPACE.chipMin,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  smallOutlineBtnText: {
+    color: TV_COLORS.textSecondary,
     fontFamily: fonts.label,
     fontSize: TV_TYPE.meta,
-    paddingRight: 12,
+    fontWeight: '600',
   },
   castRow: {
-    gap: 14,
-    paddingVertical: 8,
+    gap: 16,
+    paddingVertical: 4,
   },
   castCard: {
-    padding: 8,
-    width: 132,
+    padding: 6,
+    width: 112,
   },
   castCardInner: {
     alignItems: 'center',
   },
   castAvatar: {
-    borderRadius: 8,
-    height: 126,
+    borderRadius: 42,
+    height: 84,
     marginBottom: 8,
-    width: 104,
+    overflow: 'hidden',
+    width: 84,
   },
   castName: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.meta,
     fontWeight: '700',
     textAlign: 'center',
   },
   castRole: {
-    color: '#C7C1B7',
+    color: TV_COLORS.textMuted,
     fontFamily: fonts.body,
-    fontSize: TV_TYPE.eyebrow,
+    fontSize: TV_TYPE.MIN,
     marginTop: 2,
     textAlign: 'center',
+  },
+  // Source Picker Modal
+  modalBackdrop: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(4, 3, 1, 0.88)',
+    flex: 1,
+    justifyContent: 'center',
+    paddingHorizontal: TV_SPACE.overscanX,
+    paddingVertical: 28,
+  },
+  modalPanel: {
+    backgroundColor: TV_COLORS.surface,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderRadius: 18,
+    borderWidth: 1,
+    flex: 1,
+    maxHeight: '92%',
+    maxWidth: 860,
+    padding: 24,
+    width: '100%',
+  },
+  modalHeader: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 16,
+    justifyContent: 'space-between',
+    marginBottom: 14,
+  },
+  modalTitle: {
+    color: TV_COLORS.textPrimary,
+    fontFamily: fonts.display,
+    fontSize: 22,
+    fontWeight: '800',
+  },
+  modalSubtitle: {
+    color: TV_COLORS.textMuted,
+    fontFamily: fonts.body,
+    fontSize: TV_TYPE.meta,
+    marginTop: 4,
+  },
+  modalCloseBtn: {
+    alignItems: 'center',
+    backgroundColor: TV_COLORS.surfaceElevated,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderRadius: 999,
+    borderWidth: 1,
+    justifyContent: 'center',
+    minHeight: TV_SPACE.chipMin,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+  },
+  qualityRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 16,
+  },
+  qualityPill: {
+    alignItems: 'center',
+    backgroundColor: TV_COLORS.surfaceElevated,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderRadius: 999,
+    borderWidth: 1,
+    justifyContent: 'center',
+    minHeight: TV_SPACE.chipMin,
+    paddingHorizontal: 16,
+    paddingVertical: 6,
+  },
+  qualityPillActive: {
+    backgroundColor: TV_COLORS.goldSubtle,
+    borderColor: TV_COLORS.gold,
+  },
+  qualityPillText: {
+    color: TV_COLORS.textSecondary,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '700',
+  },
+  qualityPillTextActive: {
+    color: TV_COLORS.goldLight,
+  },
+  modalListContent: {
+    gap: 10,
+    paddingBottom: 16,
+  },
+  modalEmpty: {
+    alignItems: 'center',
+    flex: 1,
+    justifyContent: 'center',
+    paddingVertical: 32,
+  },
+  modalSourceRowWrap: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 10,
+  },
+  modalSourceRow: {
+    backgroundColor: TV_COLORS.surfaceElevated,
+    borderRadius: 12,
+    flex: 1,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  modalSourceInner: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 14,
+  },
+  qualityBadgeBox: {
+    alignItems: 'center',
+    backgroundColor: TV_COLORS.goldSubtle,
+    borderRadius: 8,
+    justifyContent: 'center',
+    minWidth: 68,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  qualityBadgeText: {
+    color: TV_COLORS.goldLight,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '800',
+  },
+  releaseName: {
+    color: TV_COLORS.textPrimary,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '700',
+  },
+  releaseMetaRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 4,
+  },
+  healthBadgeText: {
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.MIN,
+    fontWeight: '800',
+  },
+  seasonPackBadgeText: {
+    color: TV_COLORS.goldLight,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.MIN,
+    fontWeight: '800',
+  },
+  releaseMeta: {
+    color: TV_COLORS.textSecondary,
+    fontFamily: fonts.body,
+    fontSize: TV_TYPE.MIN,
+  },
+  playRowCta: {
+    color: TV_COLORS.gold,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '800',
+  },
+  modalDlBtn: {
+    alignItems: 'center',
+    backgroundColor: TV_COLORS.surfaceElevated,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderRadius: 999,
+    borderWidth: 1,
+    justifyContent: 'center',
+    minHeight: TV_SPACE.chipMin,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  toggleDeadRow: {
+    alignItems: 'flex-start',
+    marginTop: 8,
   },
 });

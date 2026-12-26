@@ -8,9 +8,10 @@ const { TorrentStreamerModule } = NativeModules;
 let activePlayerCleanup = null;
 
 /**
- * Launches a stream on Android TV in landscape orientation (using the built-in
- * 10-foot TrovaPlayerActivity or mpv-android), keeping landscape orientation
- * locked at all times on TV.
+ * Launches a stream on Android TV in landscape orientation directly in
+ * mpv-android (falling back to the built-in TrovaPlayerActivity only if mpv is
+ * not installed), always fetching English subtitles and keeping landscape
+ * orientation locked at all times on TV.
  */
 export async function launchStream({
   magnetUrl,
@@ -69,8 +70,7 @@ export async function launchStream({
     }
 
     let subtitleUrl = cachedSubtitleUrl || null;
-    const hasEnglishSubs = /\b(esub|esubs|eng\.sub|english\.sub|en\.sub)\b/i.test(title || '');
-    if (!subtitleUrl && !hasEnglishSubs && (imdbId || mediaTitle || title)) {
+    if (!subtitleUrl && (imdbId || mediaTitle || title || originalTitle || tmdbId)) {
       try {
         const cleanImdb = imdbId ? String(imdbId).trim() : '';
         const params = [];
@@ -87,14 +87,16 @@ export async function launchStream({
 
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 6000);
-        const subRes = await fetch(query, { signal: controller.signal }).catch(() => null);
-        clearTimeout(timeoutId);
-
-        if (subRes && subRes.ok) {
-          const data = await subRes.json().catch(() => null);
-          if (data?.status && data?.url) {
-            subtitleUrl = data.url;
+        try {
+          const subRes = await fetch(query, { signal: controller.signal }).catch(() => null);
+          if (subRes && subRes.ok) {
+            const data = await subRes.json().catch(() => null);
+            if (data?.status && data?.url) {
+              subtitleUrl = data.url;
+            }
           }
+        } finally {
+          clearTimeout(timeoutId);
         }
       } catch (subErr) {
         console.log('[launchStream] Subtitle fetch error:', subErr);
@@ -174,6 +176,7 @@ export async function launchStream({
     if (!playerLaunched) {
       const intentExtra = {
         title: mediaTitle || title || 'Trova TV Stream',
+        secure_uri: true,
       };
       if (subtitleUrl) {
         intentExtra.subs = [subtitleUrl];

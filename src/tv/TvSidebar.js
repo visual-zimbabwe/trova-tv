@@ -4,24 +4,25 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { TvFocusable } from './TvFocusable';
 import { GOLD_ACCENT } from '../theme/programme';
 import { fonts } from '../theme/tokens';
-import { TV_FOCUS, TV_SPACE, TV_TYPE } from './tvTheme';
+import { TV_COLORS, TV_FOCUS, TV_SPACE, TV_TYPE } from './tvTheme';
 
+/**
+ * Six uncluttered Apple TV+ top-level destinations.
+ * Route keys remain compatible with App.js (`collections` renders as "Franchises").
+ * Secondary views (`awards`, `downloads`, `movies`, `tv`) remain routable from Home/Watchlist.
+ */
 export const TV_NAV_ITEMS = [
   { key: 'search', label: 'Search' },
   { key: 'home', label: 'Home' },
-  { key: 'movies', label: 'Movies' },
-  { key: 'tv', label: 'TV Shows' },
-  { key: 'collections', label: 'Collections' },
-  { key: 'awards', label: 'Honors' },
   { key: 'discover', label: 'Discover' },
+  { key: 'collections', label: 'Franchises' },
   { key: 'watchlist', label: 'Watchlist' },
-  { key: 'downloads', label: 'Downloads' },
   { key: 'settings', label: 'Settings' },
 ];
 
 /**
  * 10-Foot Overlay Left Navigation Rail (Text-Only).
- * Preserved for compatibility; primary shell uses TvTopNav.
+ * Preserved for compatibility; primary shell uses Apple TV+ floating pill `TvTopNav`.
  */
 export function TvSidebar({
   activeTab = 'home',
@@ -82,7 +83,7 @@ export function TvSidebar({
           {TV_NAV_ITEMS.map((item) => {
             const isActive = activeTab === item.key;
             const badge =
-              item.key === 'downloads' && activeDownloadCount > 0
+              item.key === 'watchlist' && activeDownloadCount > 0
                 ? String(activeDownloadCount)
                 : item.key === 'watchlist' && watchlistCount > 0
                   ? String(watchlistCount)
@@ -173,22 +174,8 @@ const styles = StyleSheet.create({
     height: 36,
     paddingHorizontal: 6,
   },
-  brandDiamond: {
-    alignItems: 'center',
-    backgroundColor: 'rgba(212, 168, 83, 0.18)',
-    borderRadius: 8,
-    height: 32,
-    justifyContent: 'center',
-    width: 32,
-  },
-  brandMonogram: {
-    color: GOLD_ACCENT,
-    fontFamily: fonts.wordmark,
-    fontSize: 18,
-    fontWeight: '700',
-  },
   brandWordmark: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.wordmark,
     fontSize: 22,
     fontWeight: '700',
@@ -196,14 +183,14 @@ const styles = StyleSheet.create({
   },
   navList: {
     flex: 1,
-    gap: 2,
+    gap: 4,
     justifyContent: 'center',
   },
   navItem: {
     justifyContent: 'center',
-    minHeight: 41,
+    minHeight: 44,
     paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingVertical: 6,
     position: 'relative',
   },
   navItemInner: {
@@ -219,12 +206,6 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: 4,
     width: 4,
-  },
-  iconWrap: {
-    alignItems: 'center',
-    height: 24,
-    justifyContent: 'center',
-    width: 24,
   },
   labelRow: {
     alignItems: 'center',
@@ -248,29 +229,10 @@ const styles = StyleSheet.create({
     fontFamily: fonts.heading,
     fontWeight: '800',
   },
-  badgePill: {
-    backgroundColor: 'rgba(212, 168, 83, 0.22)',
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-  },
   badgeText: {
     color: GOLD_ACCENT,
     fontFamily: fonts.label,
     fontSize: TV_TYPE.badge,
     fontWeight: '700',
-  },
-  footer: {
-    alignItems: 'center',
-    height: 18,
-    justifyContent: 'center',
-    paddingHorizontal: 8,
-  },
-  footerText: {
-    color: '#9E988E',
-    fontFamily: fonts.label,
-    fontSize: TV_TYPE.eyebrow,
-    fontWeight: '700',
-    letterSpacing: 1.1,
   },
 });

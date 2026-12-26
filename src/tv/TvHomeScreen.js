@@ -1,13 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Modal, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { TvHeroBillboard } from './TvHeroBillboard';
 import { TvContentRail } from './TvContentRail';
 import { TvFocusable } from './TvFocusable';
-import { GOLD_ACCENT } from '../theme/programme';
 import { fonts } from '../theme/tokens';
-import { TV_FOCUS, TV_SPACE, TV_TYPE } from './tvTheme';
+import { TV_COLORS, TV_FOCUS, TV_SPACE, TV_TYPE } from './tvTheme';
 import {
-  getAvailableWatchlistLanguages,
   getUserWatchlistCollections,
   isDefaultCollectionId,
 } from '../lib/watchlistModel';
@@ -16,14 +14,36 @@ import {
   getAwardCeremonyRows,
   getTvAwardCeremonyRows,
 } from '../lib/awardsCatalog';
-import { getImdbTop100Movies, getImdbTop100Tv } from '../lib/imdbTop100Catalog';
+import { getStaticCollectionRows } from '../lib/collectionMovieRows';
+import {
+  applyTriStateSelection,
+  countActiveHomeFilters,
+  getAvailableHomeGenres,
+  getAvailableHomeLanguages,
+  matchesHomeGenreFilter,
+  matchesHomeLanguageFilter,
+  matchesHomeRuntimeFilter,
+  selectFilteredHeroPool,
+  triStateOf,
+} from '../lib/homeFilters';
+import { GENRE_STATE } from '../lib/genreTriState';
 import { sortRailItems, toggleRailSortMode } from '../lib/railSort';
 import { loadRailSortPrefs, saveRailSortPrefs } from '../lib/storage';
 
+const RUNTIME_PRESETS = [
+  { key: 'any', label: 'Any Length', min: '', max: '' },
+  { key: 'short', label: 'Under 90m', min: '', max: '90' },
+  { key: 'standard', label: '90 – 120m', min: '90', max: '120' },
+  { key: 'long', label: '120 – 150m', min: '120', max: '150' },
+  { key: 'epic', label: '150m+', min: '150', max: '' },
+];
+
 /**
- * S02: 10-Foot Home / Movies / TV Shows Hub.
- * Combines a widescreen 16:9 Hero Billboard with horizontal D-pad swimlanes
- * for Trending Top 10, Now Playing, Watchlist Collections, IMDb Top 100, and Global Awards.
+ * Apple TV-Grade 10-Foot Home Stage.
+ * - Full-bleed Hero Billboard deduplicated against Rail #1 via `selectFilteredHeroPool`.
+ * - Single uncluttered quick-action strip (`All · Movies · Shows`, `Filters` modal, `Discover`, `Honors`).
+ * - Lightweight Home Tri-State Filter modal (Include/Exclude Genre, Language, Runtime).
+ * - Spacious 16:9 landscape `TvContentRail` swimlanes.
  */
 export function TvHomeScreen({
   watchlist = [],
@@ -38,10 +58,18 @@ export function TvHomeScreen({
   onNavigateTab,
 }) {
   const scrollRef = useRef(null);
-  const [selectedLang, setSelectedLang] = useState(null);
   const [railSortPrefs, setRailSortPrefs] = useState({});
   const [trending, setTrending] = useState([]);
   const [nowPlaying, setNowPlaying] = useState([]);
+  const [filterModalOpen, setFilterModalOpen] = useState(false);
+
+  // Unified Home Tri-State Filter state (aligned with Mobile homeFilters.js)
+  const [includeGenreIds, setIncludeGenreIds] = useState([]);
+  const [excludeGenreIds, setExcludeGenreIds] = useState([]);
+  const [includeLanguages, setIncludeLanguages] = useState([]);
+  const [excludeLanguages, setExcludeLanguages] = useState([]);
+  const [minRuntime, setMinRuntime] = useState('');
+  const [maxRuntime, setMaxRuntime] = useState('');
 
   const handleTopFocus = useCallback(() => {
     scrollRef.current?.scrollTo({ y: 0, animated: true });
@@ -49,7 +77,7 @@ export function TvHomeScreen({
 
   const handleRailFocus = useCallback((railY) => {
     if (typeof railY === 'number') {
-      scrollRef.current?.scrollTo({ y: Math.max(0, railY - 120), animated: true });
+      scrollRef.current?.scrollTo({ y: Math.max(0, railY - 110), animated: true });
     }
   }, []);
 
@@ -93,67 +121,99 @@ export function TvHomeScreen({
     });
   }, []);
 
-  const matchesFilter = useCallback(
+  const resetHomeFilters = useCallback(() => {
+    setIncludeGenreIds([]);
+    setExcludeGenreIds([]);
+    setIncludeLanguages([]);
+    setExcludeLanguages([]);
+    setMinRuntime('');
+    setMaxRuntime('');
+  }, []);
+
+  const activeFilterCount = useMemo(
+    () =>
+      countActiveHomeFilters({
+        genreIds: includeGenreIds,
+        excludeGenreIds,
+        includeLanguages,
+        excludeLanguages,
+        minRuntime,
+        maxRuntime,
+      }),
+    [includeGenreIds, excludeGenreIds, includeLanguages, excludeLanguages, minRuntime, maxRuntime],
+  );
+
+  const matchesHomeFilter = useCallback(
     (item) => {
       if (!item) return false;
       if (mediaFilter && item.mediaType && item.mediaType !== mediaFilter) {
         return false;
       }
-      if (selectedLang) {
-        const code =
-          item.originalLanguageCode ||
-          (typeof item.originalLanguage === 'string' ? item.originalLanguage : '') ||
-          item.language ||
-          '';
-        if (selectedLang === 'other') {
-          if (['en', 'fr', 'es', 'de', 'ja', 'ko', 'it', 'da', 'zh', 'hi'].includes(code)) {
-            return false;
-          }
-        } else if (code && code !== selectedLang) {
-          return false;
-        }
+      if (!matchesHomeGenreFilter(item, includeGenreIds, excludeGenreIds)) {
+        return false;
+      }
+      if (!matchesHomeLanguageFilter(item, includeLanguages, excludeLanguages)) {
+        return false;
+      }
+      if (!matchesHomeRuntimeFilter(item, minRuntime, maxRuntime)) {
+        return false;
       }
       return true;
     },
-    [mediaFilter, selectedLang],
+    [
+      mediaFilter,
+      includeGenreIds,
+      excludeGenreIds,
+      includeLanguages,
+      excludeLanguages,
+      minRuntime,
+      maxRuntime,
+    ],
+  );
+
+  const filmAwardRows = useMemo(() => getAwardCeremonyRows(), []);
+  const tvAwardRows = useMemo(() => getTvAwardCeremonyRows(), []);
+
+  const honorsPool = useMemo(() => {
+    const combined = [];
+    filmAwardRows.slice(0, 6).forEach((r) => {
+      if (Array.isArray(r.items)) combined.push(...r.items);
+    });
+    tvAwardRows.slice(0, 4).forEach((r) => {
+      if (Array.isArray(r.items)) combined.push(...r.items);
+    });
+    return combined;
+  }, [filmAwardRows, tvAwardRows]);
+
+  const availableGenres = useMemo(
+    () =>
+      getAvailableHomeGenres(
+        [...watchlist, ...trending, ...nowPlaying, ...honorsPool],
+        mediaFilter,
+      ).slice(0, 16),
+    [watchlist, trending, nowPlaying, honorsPool, mediaFilter],
+  );
+
+  const availableLanguages = useMemo(
+    () =>
+      getAvailableHomeLanguages(watchlist, collections, honorsPool, mediaFilter).slice(0, 12),
+    [watchlist, collections, honorsPool, mediaFilter],
   );
 
   const filteredWatchlist = useMemo(
-    () => watchlist.filter(matchesFilter),
-    [watchlist, matchesFilter],
+    () => watchlist.filter(matchesHomeFilter),
+    [watchlist, matchesHomeFilter],
   );
 
-  const availableLanguages = useMemo(() => {
-    const raw = getAvailableWatchlistLanguages(watchlist, collections);
-    return raw.slice(0, 7);
-  }, [watchlist, collections]);
-
   const filteredTrending = useMemo(
-    () => trending.filter(matchesFilter).slice(0, 12),
-    [trending, matchesFilter],
+    () => trending.filter(matchesHomeFilter).slice(0, 12),
+    [trending, matchesHomeFilter],
   );
 
   const filteredNowPlaying = useMemo(
-    () =>
-      mediaFilter === 'tv' ? [] : nowPlaying.filter(matchesFilter).slice(0, 16),
-    [nowPlaying, mediaFilter, matchesFilter],
+    () => (mediaFilter === 'tv' ? [] : nowPlaying.filter(matchesHomeFilter).slice(0, 16)),
+    [nowPlaying, mediaFilter, matchesHomeFilter],
   );
-
-  const imdbTopMovies = useMemo(
-    () => (mediaFilter === 'tv' ? [] : getImdbTop100Movies().slice(0, 20)),
-    [mediaFilter],
-  );
-
-  const imdbTopTv = useMemo(
-    () => (mediaFilter === 'movie' ? [] : getImdbTop100Tv().slice(0, 20)),
-    [mediaFilter],
-  );
-
-  const awardRails = useMemo(() => {
-    const filmRows = mediaFilter === 'tv' ? [] : getAwardCeremonyRows().slice(0, 5);
-    const tvRows = mediaFilter === 'movie' ? [] : getTvAwardCeremonyRows().slice(0, 5);
-    return [...filmRows, ...tvRows];
-  }, [mediaFilter]);
 
   const userCollections = useMemo(
     () => getUserWatchlistCollections(collections),
@@ -177,8 +237,8 @@ export function TvHomeScreen({
       const mode = railSortPrefs['wl-movies'] || 'rating';
       rails.push({
         id: 'wl-movies',
-        title: 'Saved Films',
-        items: sortRailItems(defaultMovies, mode).slice(0, 28),
+        title: 'Watchlist Movies',
+        items: sortRailItems(defaultMovies, mode).slice(0, 24),
         sortMode: mode,
       });
     }
@@ -187,8 +247,8 @@ export function TvHomeScreen({
       const mode = railSortPrefs['wl-tv'] || 'rating';
       rails.push({
         id: 'wl-tv',
-        title: 'Saved Series',
-        items: sortRailItems(defaultTv, mode).slice(0, 28),
+        title: 'Watchlist Shows',
+        items: sortRailItems(defaultTv, mode).slice(0, 24),
         sortMode: mode,
       });
     }
@@ -203,7 +263,7 @@ export function TvHomeScreen({
         rails.push({
           id: railId,
           title: col.name,
-          items: sortRailItems(colItems, mode).slice(0, 28),
+          items: sortRailItems(colItems, mode).slice(0, 24),
           sortMode: mode,
         });
       }
@@ -212,268 +272,629 @@ export function TvHomeScreen({
     return rails;
   }, [filteredWatchlist, mediaFilter, railSortPrefs, userCollections]);
 
-  const heroItems = useMemo(() => {
-    const combined = [
-      ...(filteredTrending || []),
-      ...(filteredNowPlaying || []),
-      ...(spotlight ? spotlight.filter(matchesFilter) : []),
-      ...(filteredWatchlist || []),
-    ];
-    const seen = new Set();
-    const out = [];
-    for (const item of combined) {
-      if (!item?.tmdbId) continue;
-      const k = `${item.mediaType || 'movie'}:${item.tmdbId}`;
-      if (seen.has(k)) continue;
-      seen.add(k);
-      out.push(item);
-      if (out.length >= 10) break;
+  const featuredFranchises = useMemo(() => {
+    if (mediaFilter === 'tv') return [];
+    try {
+      const all = getStaticCollectionRows(12) || [];
+      return all
+        .map((row) => ({
+          ...row,
+          items: (row.items || row.movies || []).filter(matchesHomeFilter),
+        }))
+        .filter((row) => row.items.length >= 2)
+        .slice(0, 3);
+    } catch {
+      return [];
     }
-    return out;
-  }, [spotlight, matchesFilter, filteredTrending, filteredNowPlaying, filteredWatchlist]);
+  }, [mediaFilter, matchesHomeFilter]);
+
+  const filteredFilmAwards = useMemo(() => {
+    if (mediaFilter === 'tv') return [];
+    return filmAwardRows
+      .slice(0, 4)
+      .map((row) => ({
+        ...row,
+        items: (row.items || []).filter(matchesHomeFilter).slice(0, 18),
+      }))
+      .filter((row) => row.items.length > 0);
+  }, [filmAwardRows, mediaFilter, matchesHomeFilter]);
+
+  const filteredTvAwards = useMemo(() => {
+    if (mediaFilter === 'movie') return [];
+    return tvAwardRows
+      .slice(0, 3)
+      .map((row) => ({
+        ...row,
+        items: (row.items || []).filter(matchesHomeFilter).slice(0, 18),
+      }))
+      .filter((row) => row.items.length > 0);
+  }, [tvAwardRows, mediaFilter, matchesHomeFilter]);
+
+  // Deduplicate Hero #1 against Rail #1 using Mobile's selectFilteredHeroPool
+  const heroItems = useMemo(() => {
+    const primaryRails = [
+      ...watchlistRails,
+      ...(filteredTrending.length > 0 ? [{ items: filteredTrending }] : []),
+      ...(filteredNowPlaying.length > 0 ? [{ items: filteredNowPlaying }] : []),
+    ];
+    const pooled = selectFilteredHeroPool(
+      primaryRails,
+      filteredFilmAwards,
+      filteredTvAwards,
+      10,
+    );
+    if (pooled.length > 0) return pooled;
+    return (spotlight || []).filter(matchesHomeFilter).slice(0, 10);
+  }, [
+    watchlistRails,
+    filteredTrending,
+    filteredNowPlaying,
+    filteredFilmAwards,
+    filteredTvAwards,
+    spotlight,
+    matchesHomeFilter,
+  ]);
+
+  const handleTriStateGenre = useCallback((genreId, gesture) => {
+    setIncludeGenreIds((prevInc) => {
+      let nextInc = prevInc;
+      setExcludeGenreIds((prevExc) => {
+        const res = applyTriStateSelection(prevInc, prevExc, genreId, gesture);
+        nextInc = res.include;
+        return res.exclude;
+      });
+      return nextInc;
+    });
+  }, []);
+
+  const handleTriStateLang = useCallback((code, gesture) => {
+    setIncludeLanguages((prevInc) => {
+      let nextInc = prevInc;
+      setExcludeLanguages((prevExc) => {
+        const res = applyTriStateSelection(prevInc, prevExc, code, gesture);
+        nextInc = res.include;
+        return res.exclude;
+      });
+      return nextInc;
+    });
+  }, []);
 
   return (
-    <ScrollView
-      ref={scrollRef}
-      style={styles.scroll}
-      contentContainerStyle={styles.scrollContent}
-      showsVerticalScrollIndicator={false}
-    >
-      {/* Widescreen 16:9 Hero Billboard */}
-      <TvHeroBillboard
-        items={heroItems}
-        savedKeys={savedKeys}
-        onSelectItem={onSelectItem}
-        onPlayNow={onPlayNow}
-        onToggleWatchlist={onToggleWatchlist}
-        onHeroFocus={handleTopFocus}
-      />
+    <View style={styles.root}>
+      <ScrollView
+        ref={scrollRef}
+        style={styles.scroll}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Full-Bleed Apple TV+ Hero Billboard */}
+        <TvHeroBillboard
+          items={heroItems}
+          savedKeys={savedKeys}
+          onSelectItem={onSelectItem}
+          onPlayNow={onPlayNow}
+          onToggleWatchlist={onToggleWatchlist}
+          onHeroFocus={handleTopFocus}
+        />
 
-      {/* Clean Text Filter Bar */}
-      <View style={styles.filterBar}>
-        {[
-          { key: 'all', value: null, label: 'All Programme' },
-          { key: 'movie', value: 'movie', label: 'Films' },
-          { key: 'tv', value: 'tv', label: 'TV Series' },
-        ].map((facet) => {
-          const active = (mediaFilter || null) === facet.value;
-          return (
+        {/* Single Breathable Quick-Action Strip */}
+        <View style={styles.quickStrip}>
+          <View style={styles.mediaGroup}>
+            {[
+              { key: 'all', value: null, label: 'All' },
+              { key: 'movie', value: 'movie', label: 'Movies' },
+              { key: 'tv', value: 'tv', label: 'Shows' },
+            ].map((facet) => {
+              const active = (mediaFilter || null) === facet.value;
+              return (
+                <TvFocusable
+                  key={facet.key}
+                  appearance="pill"
+                  onFocus={handleTopFocus}
+                  onPress={() => onMediaFilterChange?.(facet.value)}
+                  scaleOnFocus={TV_FOCUS.scaleSmall}
+                  borderRadius={999}
+                  style={[styles.stripPill, active && styles.stripPillActive]}
+                >
+                  {({ focused }) => (
+                    <Text
+                      style={[
+                        styles.stripPillText,
+                        active && styles.stripPillTextActive,
+                        focused && !active && styles.textFocused,
+                      ]}
+                    >
+                      {facet.label}
+                    </Text>
+                  )}
+                </TvFocusable>
+              );
+            })}
+          </View>
+
+          <View style={styles.utilityGroup}>
             <TvFocusable
-              key={facet.key}
-              appearance="text"
+              appearance="pill"
               onFocus={handleTopFocus}
-              onPress={() => onMediaFilterChange?.(facet.value)}
+              onPress={() => setFilterModalOpen(true)}
               scaleOnFocus={TV_FOCUS.scaleSmall}
-              borderRadius={6}
-              style={styles.filterItem}
+              borderRadius={999}
+              style={[styles.stripPill, activeFilterCount > 0 && styles.stripPillActive]}
+              accessibilityLabel={`Home Filters${activeFilterCount > 0 ? `, ${activeFilterCount} active` : ''}`}
             >
               {({ focused }) => (
-                <View style={styles.filterItemInner}>
-                  <Text
-                    style={[
-                      styles.filterText,
-                      active && styles.filterTextActive,
-                      focused && styles.filterTextFocused,
-                    ]}
-                  >
-                    {facet.label}
-                  </Text>
-                  {active ? <View style={styles.activeUnderline} /> : null}
-                </View>
+                <Text
+                  style={[
+                    styles.stripPillText,
+                    activeFilterCount > 0 && styles.stripPillTextActive,
+                    focused && activeFilterCount === 0 && styles.textFocused,
+                  ]}
+                >
+                  {activeFilterCount > 0 ? `Filters (${activeFilterCount})` : 'Filters'}
+                </Text>
               )}
             </TvFocusable>
-          );
-        })}
 
-        {/* Language Quick Filters */}
-        {availableLanguages.map((lang) => {
-          const active = selectedLang === lang.code;
-          return (
             <TvFocusable
-              key={lang.code}
               appearance="text"
               onFocus={handleTopFocus}
-              onPress={() => setSelectedLang((prev) => (prev === lang.code ? null : lang.code))}
+              onPress={() => onNavigateTab?.('discover')}
               scaleOnFocus={TV_FOCUS.scaleSmall}
-              borderRadius={6}
-              style={styles.filterItem}
+              borderRadius={999}
+              style={styles.stripLink}
             >
               {({ focused }) => (
-                <View style={styles.filterItemInner}>
-                  <Text
-                    style={[
-                      styles.filterText,
-                      active && styles.filterTextActive,
-                      focused && styles.filterTextFocused,
-                    ]}
-                  >
-                    {lang.label}
-                  </Text>
-                  {active ? <View style={styles.activeUnderline} /> : null}
-                </View>
+                <Text style={[styles.stripLinkText, focused && styles.textFocused]}>
+                  Discover
+                </Text>
               )}
             </TvFocusable>
-          );
-        })}
 
-        <TvFocusable
-          appearance="text"
-          onFocus={handleTopFocus}
-          onPress={() => onNavigateTab?.('discover')}
-          scaleOnFocus={TV_FOCUS.scaleSmall}
-          borderRadius={6}
-          style={styles.filterItem}
-        >
-          {({ focused }) => (
-            <Text
-              style={[
-                styles.filterText,
-                { color: GOLD_ACCENT },
-                focused && styles.filterTextFocused,
-              ]}
+            <TvFocusable
+              appearance="text"
+              onFocus={handleTopFocus}
+              onPress={() => onNavigateTab?.('awards')}
+              scaleOnFocus={TV_FOCUS.scaleSmall}
+              borderRadius={999}
+              style={styles.stripLink}
             >
-              Discover Filters
-            </Text>
-          )}
-        </TvFocusable>
-      </View>
+              {({ focused }) => (
+                <Text style={[styles.stripLinkText, focused && styles.textFocused]}>
+                  Honors
+                </Text>
+              )}
+            </TvFocusable>
+          </View>
+        </View>
 
-      {/* Top 10 Trending Swimlane (Ranked 10-Foot Rail) */}
-      {filteredTrending.length > 0 ? (
-        <TvContentRail
-          title="Top 10 Trending Now"
-          data={filteredTrending.slice(0, 10)}
-          showRank={true}
-          savedKeys={savedKeys}
-          onSelectItem={onSelectItem}
-          onToggleWatchlist={onToggleWatchlist}
-          onRailFocus={handleRailFocus}
-        />
-      ) : null}
-
-      {/* Watchlist & User Collections Swimlanes */}
-      {watchlistRails.map((rail) => (
-        <TvContentRail
-          key={rail.id}
-          title={rail.title}
-          data={rail.items}
-          savedKeys={savedKeys}
-          sortMode={rail.sortMode}
-          onToggleSort={() => handleToggleRailSort(rail.id)}
-          onSeeAll={() => onNavigateTab?.('watchlist')}
-          onSelectItem={onSelectItem}
-          onToggleWatchlist={onToggleWatchlist}
-          onRailFocus={handleRailFocus}
-        />
-      ))}
-
-      {/* Now Playing in Cinemas */}
-      {filteredNowPlaying.length > 0 ? (
-        <TvContentRail
-          title="Now Playing in Cinemas"
-          data={filteredNowPlaying}
-          savedKeys={savedKeys}
-          onSelectItem={onSelectItem}
-          onToggleWatchlist={onToggleWatchlist}
-          onRailFocus={handleRailFocus}
-        />
-      ) : null}
-
-      {/* IMDb Top 100 Ranked Swimlanes */}
-      {imdbTopMovies.length > 0 ? (
-        <TvContentRail
-          title="IMDb Top 100 Films"
-          data={imdbTopMovies}
-          showRank={true}
-          savedKeys={savedKeys}
-          onSeeAll={() => onNavigateTab?.('collections')}
-          onSelectItem={onSelectItem}
-          onToggleWatchlist={onToggleWatchlist}
-          onRailFocus={handleRailFocus}
-        />
-      ) : null}
-
-      {imdbTopTv.length > 0 ? (
-        <TvContentRail
-          title="IMDb Top 100 TV Series"
-          data={imdbTopTv}
-          showRank={true}
-          savedKeys={savedKeys}
-          onSeeAll={() => onNavigateTab?.('collections')}
-          onSelectItem={onSelectItem}
-          onToggleWatchlist={onToggleWatchlist}
-          onRailFocus={handleRailFocus}
-        />
-      ) : null}
-
-      {/* Global Film & TV Award Ceremonies Preview */}
-      {awardRails.map((row, idx) => {
-        const rowId = row.category?.id || row.id || `award-${idx}`;
-        const rowTitle = row.category?.label || row.category?.fullName || row.title || 'Honors';
-        return (
+        {/* Watchlist & User Collections Landscape Swimlanes */}
+        {watchlistRails.map((rail) => (
           <TvContentRail
-            key={rowId}
-            title={rowTitle}
-            data={(row.items || []).slice(0, 20)}
+            key={rail.id}
+            title={rail.title}
+            data={rail.items}
+            variant="landscape"
             savedKeys={savedKeys}
-            onSeeAll={() => onNavigateTab?.('awards')}
+            sortMode={rail.sortMode}
+            onToggleSort={() => handleToggleRailSort(rail.id)}
+            onSeeAll={() => onNavigateTab?.('watchlist')}
             onSelectItem={onSelectItem}
             onToggleWatchlist={onToggleWatchlist}
             onRailFocus={handleRailFocus}
           />
-        );
-      })}
-    </ScrollView>
+        ))}
+
+        {/* Trending Now */}
+        {filteredTrending.length > 0 ? (
+          <TvContentRail
+            title="Trending Now"
+            data={filteredTrending.slice(0, 10)}
+            variant="landscape"
+            showRank={true}
+            savedKeys={savedKeys}
+            onSelectItem={onSelectItem}
+            onToggleWatchlist={onToggleWatchlist}
+            onRailFocus={handleRailFocus}
+          />
+        ) : null}
+
+        {/* New Releases */}
+        {filteredNowPlaying.length > 0 ? (
+          <TvContentRail
+            title="New Releases"
+            data={filteredNowPlaying}
+            variant="landscape"
+            savedKeys={savedKeys}
+            onSelectItem={onSelectItem}
+            onToggleWatchlist={onToggleWatchlist}
+            onRailFocus={handleRailFocus}
+          />
+        ) : null}
+
+        {/* Featured Franchises */}
+        {featuredFranchises.map((row, idx) => (
+          <TvContentRail
+            key={row.id || row.title || `franchise-${idx}`}
+            title={row.title || row.name}
+            subtitle="Franchise"
+            data={row.items}
+            variant="landscape"
+            savedKeys={savedKeys}
+            onSeeAll={() => onNavigateTab?.('collections')}
+            onSelectItem={onSelectItem}
+            onToggleWatchlist={onToggleWatchlist}
+            onRailFocus={handleRailFocus}
+          />
+        ))}
+
+        {/* Global Cinema & TV Honors */}
+        {[...filteredFilmAwards, ...filteredTvAwards].map((row, idx) => {
+          const rowId = row.category?.id || row.id || `award-${idx}`;
+          const rowTitle = row.category?.label || row.category?.fullName || row.title || 'Honors';
+          return (
+            <TvContentRail
+              key={rowId}
+              title={rowTitle}
+              data={row.items}
+              variant="landscape"
+              savedKeys={savedKeys}
+              onSeeAll={() => onNavigateTab?.('awards')}
+              onSelectItem={onSelectItem}
+              onToggleWatchlist={onToggleWatchlist}
+              onRailFocus={handleRailFocus}
+            />
+          );
+        })}
+      </ScrollView>
+
+      {/* Lightweight Home Tri-State Filter Modal */}
+      <Modal
+        visible={filterModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setFilterModalOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalSheet}>
+            <View style={styles.modalHeader}>
+              <View>
+                <Text style={styles.modalTitle}>Filter Home</Text>
+                <Text style={styles.modalHint}>
+                  Press to include · Hold to exclude
+                </Text>
+              </View>
+              <View style={styles.modalHeaderActions}>
+                {activeFilterCount > 0 ? (
+                  <TvFocusable
+                    appearance="pill"
+                    onPress={resetHomeFilters}
+                    borderRadius={999}
+                    style={styles.modalActionBtn}
+                  >
+                    {({ focused }) => (
+                      <Text
+                        style={[
+                          styles.modalActionText,
+                          { color: TV_COLORS.gold },
+                          focused && styles.textFocused,
+                        ]}
+                      >
+                        Reset
+                      </Text>
+                    )}
+                  </TvFocusable>
+                ) : null}
+                <TvFocusable
+                  appearance="pill"
+                  hasTVPreferredFocus={true}
+                  onPress={() => setFilterModalOpen(false)}
+                  borderRadius={999}
+                  style={[styles.modalActionBtn, styles.modalDoneBtn]}
+                >
+                  <Text style={styles.modalDoneText}>Done</Text>
+                </TvFocusable>
+              </View>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {/* Genres (Tri-State Include / Exclude) */}
+              {availableGenres.length > 0 ? (
+                <View style={styles.modalSection}>
+                  <Text style={styles.modalSectionLabel}>Genres</Text>
+                  <View style={styles.chipsWrap}>
+                    {availableGenres.map((g) => {
+                      const state = triStateOf(g.id, includeGenreIds, excludeGenreIds);
+                      const isInc = state === GENRE_STATE.INCLUDE;
+                      const isExc = state === GENRE_STATE.EXCLUDE;
+                      return (
+                        <TvFocusable
+                          key={g.id}
+                          appearance="pill"
+                          onPress={() => handleTriStateGenre(g.id, 'tap')}
+                          onLongPress={() => handleTriStateGenre(g.id, 'hold')}
+                          borderRadius={999}
+                          style={[
+                            styles.filterChip,
+                            isInc && styles.filterChipInclude,
+                            isExc && styles.filterChipExclude,
+                          ]}
+                        >
+                          {({ focused }) => (
+                            <Text
+                              style={[
+                                styles.filterChipText,
+                                isInc && styles.filterChipTextInclude,
+                                isExc && styles.filterChipTextExclude,
+                                focused && !isInc && styles.textFocused,
+                              ]}
+                            >
+                              {isExc ? `Exclude ${g.label}` : g.label}
+                            </Text>
+                          )}
+                        </TvFocusable>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
+
+              {/* Languages (Tri-State Include / Exclude) */}
+              {availableLanguages.length > 0 ? (
+                <View style={styles.modalSection}>
+                  <Text style={styles.modalSectionLabel}>Languages</Text>
+                  <View style={styles.chipsWrap}>
+                    {availableLanguages.map((lang) => {
+                      const state = triStateOf(lang.code, includeLanguages, excludeLanguages);
+                      const isInc = state === GENRE_STATE.INCLUDE;
+                      const isExc = state === GENRE_STATE.EXCLUDE;
+                      return (
+                        <TvFocusable
+                          key={lang.code}
+                          appearance="pill"
+                          onPress={() => handleTriStateLang(lang.code, 'tap')}
+                          onLongPress={() => handleTriStateLang(lang.code, 'hold')}
+                          borderRadius={999}
+                          style={[
+                            styles.filterChip,
+                            isInc && styles.filterChipInclude,
+                            isExc && styles.filterChipExclude,
+                          ]}
+                        >
+                          {({ focused }) => (
+                            <Text
+                              style={[
+                                styles.filterChipText,
+                                isInc && styles.filterChipTextInclude,
+                                isExc && styles.filterChipTextExclude,
+                                focused && !isInc && styles.textFocused,
+                              ]}
+                            >
+                              {isExc ? `Exclude ${lang.label}` : lang.label}
+                            </Text>
+                          )}
+                        </TvFocusable>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
+
+              {/* Runtime (Movies) */}
+              {mediaFilter !== 'tv' ? (
+                <View style={styles.modalSection}>
+                  <Text style={styles.modalSectionLabel}>Movie Runtime</Text>
+                  <View style={styles.chipsWrap}>
+                    {RUNTIME_PRESETS.map((rt) => {
+                      const active = minRuntime === rt.min && maxRuntime === rt.max;
+                      return (
+                        <TvFocusable
+                          key={rt.key}
+                          appearance="pill"
+                          onPress={() => {
+                            setMinRuntime(rt.min);
+                            setMaxRuntime(rt.max);
+                          }}
+                          borderRadius={999}
+                          style={[styles.filterChip, active && styles.filterChipInclude]}
+                        >
+                          {({ focused }) => (
+                            <Text
+                              style={[
+                                styles.filterChipText,
+                                active && styles.filterChipTextInclude,
+                                focused && !active && styles.textFocused,
+                              ]}
+                            >
+                              {rt.label}
+                            </Text>
+                          )}
+                        </TvFocusable>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  root: {
+    backgroundColor: TV_COLORS.canvas,
+    flex: 1,
+  },
   scroll: {
-    backgroundColor: '#040301',
+    backgroundColor: TV_COLORS.canvas,
     flex: 1,
   },
   scrollContent: {
     paddingBottom: 64,
   },
-  filterBar: {
+  quickStrip: {
     alignItems: 'center',
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 14,
-    marginBottom: 22,
+    justifyContent: 'space-between',
+    marginBottom: 24,
     paddingHorizontal: TV_SPACE.overscanX,
   },
-  filterItem: {
+  mediaGroup: {
     alignItems: 'center',
+    flexDirection: 'row',
+    gap: 10,
+  },
+  utilityGroup: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 14,
+  },
+  stripPill: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(245, 238, 225, 0.07)',
     justifyContent: 'center',
     minHeight: TV_SPACE.chipMin,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
   },
-  filterItemInner: {
-    alignItems: 'center',
+  stripPillActive: {
+    backgroundColor: TV_COLORS.gold,
   },
-  filterText: {
-    color: '#ABA59B',
+  stripPillText: {
+    color: TV_COLORS.textSecondary,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.meta,
     fontWeight: '700',
   },
-  filterTextActive: {
-    color: GOLD_ACCENT,
+  stripPillTextActive: {
+    color: TV_COLORS.goldInk,
+    fontWeight: '800',
+  },
+  stripLink: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: TV_SPACE.chipMin,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  stripLinkText: {
+    color: TV_COLORS.gold,
     fontFamily: fonts.heading,
+    fontSize: TV_TYPE.meta,
     fontWeight: '700',
   },
-  filterTextFocused: {
+  textFocused: {
     color: '#FFFFFF',
+    fontWeight: '800',
+  },
+  modalBackdrop: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(4, 3, 1, 0.84)',
+    flex: 1,
+    justifyContent: 'center',
+    padding: 40,
+  },
+  modalSheet: {
+    backgroundColor: TV_COLORS.surface,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderRadius: 18,
+    borderWidth: 1,
+    maxHeight: '88%',
+    padding: 28,
+    width: '86%',
+  },
+  modalHeader: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginBottom: 20,
+  },
+  modalTitle: {
+    color: TV_COLORS.textPrimary,
+    fontFamily: fonts.display,
+    fontSize: TV_TYPE.h1,
+    fontWeight: '800',
+  },
+  modalHint: {
+    color: TV_COLORS.textMuted,
+    fontFamily: fonts.label,
+    fontSize: TV_TYPE.eyebrow,
+    marginTop: 2,
+  },
+  modalHeaderActions: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 12,
+  },
+  modalActionBtn: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 40,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+  },
+  modalActionText: {
+    color: TV_COLORS.textSecondary,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '700',
+  },
+  modalDoneBtn: {
+    backgroundColor: TV_COLORS.gold,
+  },
+  modalDoneText: {
+    color: TV_COLORS.goldInk,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '800',
+  },
+  modalSection: {
+    marginBottom: 22,
+  },
+  modalSectionLabel: {
+    color: TV_COLORS.textSecondary,
+    fontFamily: fonts.heading,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '700',
+    marginBottom: 10,
+  },
+  chipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  filterChip: {
+    alignItems: 'center',
+    backgroundColor: 'rgba(245, 238, 225, 0.07)',
+    justifyContent: 'center',
+    minHeight: 40,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  filterChipInclude: {
+    backgroundColor: TV_COLORS.gold,
+  },
+  filterChipExclude: {
+    backgroundColor: TV_COLORS.excludeFill,
+    borderColor: TV_COLORS.excludeBorder,
+    borderWidth: 1,
+  },
+  filterChipText: {
+    color: TV_COLORS.textSecondary,
+    fontFamily: fonts.label,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '600',
+  },
+  filterChipTextInclude: {
+    color: TV_COLORS.goldInk,
     fontFamily: fonts.heading,
     fontWeight: '800',
   },
-  activeUnderline: {
-    backgroundColor: GOLD_ACCENT,
-    borderRadius: 1,
-    height: 2,
-    marginTop: 4,
-    width: '100%',
+  filterChipTextExclude: {
+    color: TV_COLORS.excludeText,
+    fontFamily: fonts.heading,
+    fontWeight: '700',
   },
 });

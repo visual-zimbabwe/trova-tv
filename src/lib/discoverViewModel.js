@@ -22,11 +22,23 @@ import {
   sortByAirDateAsc,
   translateSortByForMediaType,
 } from './tvAiringFilter';
-import { REGION_QUICK_PICK_FILTERS } from './smartFilters';
+import {
+  REGION_QUICK_PICK_FILTERS,
+  isSmartFilterApplicableToMediaType,
+} from './smartFilters';
 import { matchesSeasonsRange } from './discoverRanges';
 import { getProviderIdsForService } from './providerAvailability';
+import {
+  reconcilePaginatedTotal,
+  dedupeDiscoverItems,
+  canonicalFilterSignatureWithoutSort,
+  canonicalDiscoverQueryKey,
+  createDiscoverQueryCache,
+  filterReleasedDiscoverItems,
+} from './discoverPagination';
 
 const REGION_SMART_TAG_KEYS = new Set(REGION_QUICK_PICK_FILTERS.map((f) => f.key));
+const DOCUMENTARY_GENRE_ID = 99;
 
 /**
  * Structural equality over the filter object. Both sides are plain objects built
@@ -44,9 +56,7 @@ function filtersEqual(a, b) {
  * never change the number of matching titles.
  */
 export function filterSignatureWithoutSort(f) {
-  if (!f) return '';
-  const { sortBy: _ignoredSortBy, ...rest } = f;
-  return JSON.stringify(rest);
+  return canonicalFilterSignatureWithoutSort(f);
 }
 
 const DEFAULT_FILTERS = {
@@ -109,7 +119,10 @@ export function useDiscoverViewModel() {
   const [countriesLoading, setCountriesLoading] = useState(false);
 
   const [results, setResults] = useState([]);
+  const resultsRef = useRef([]);
+  resultsRef.current = results;
   const [totalResults, setTotalResults] = useState(0);
+  const [totalResultsEstimated, setTotalResultsEstimated] = useState(false);
   const [totalPages, setTotalPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(0); // 0 = not yet searched
 
@@ -119,11 +132,21 @@ export function useDiscoverViewModel() {
   // unknown (invalid range, in-flight, error, or the airing filter which has no
   // cheap count).
   const [previewCount, setPreviewCount] = useState(null);
+  const [previewCountEstimated, setPreviewCountEstimated] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
   const previewTokenRef = useRef(0);
   // Canonical count cache keyed by filterSignatureWithoutSort(filters) so
   // switching between any sort options never alters previewCount or totalResults.
   const canonicalCountBySignatureRef = useRef(new Map());
+  // Bounded LRU + TTL query cache with in-flight promise deduplication shared
+  // between the debounced live preview, committed search(), and loadMore().
+  const queryCacheRef = useRef(null);
+  if (!queryCacheRef.current) {
+    queryCacheRef.current = createDiscoverQueryCache({
+      maxEntries: 32,
+      ttlMs: 5 * 60 * 1000,
+    });
+  }
 
   // Snapshot of the filters that produced the currently-shown results. Compared
   // against live `filters` to know whether the results on screen are stale.
@@ -197,6 +220,46 @@ export function useDiscoverViewModel() {
 
   const updateFilter = useCallback((key, value) => {
     setFilters((prev) => ({ ...prev, [key]: value }));
+    setValidationError(null);
+  }, []);
+
+  const updateFilters = useCallback((patch) => {
+    if (!patch || typeof patch !== 'object') return;
+    setFilters((prev) => ({ ...prev, ...patch }));
+    setValidationError(null);
+  }, []);
+
+  // Atomically switch mediaType ('movie' | 'tv'), preserving Documentary (id 99
+  // is shared across Movie and TV in TMDB) and universal Quick Picks while
+  // clearing media-specific filters in a single state transition so preview
+  // queries never fire with half-migrated cross-media state.
+  const setMediaType = useCallback((nextMediaType) => {
+    setFilters((prev) => {
+      if (prev.mediaType === nextMediaType) return prev;
+      const nextSort = translateSortByForMediaType(prev.sortBy, nextMediaType);
+      return {
+        ...prev,
+        mediaType: nextMediaType,
+        genreIds: (prev.genreIds || []).filter((id) => id === DOCUMENTARY_GENRE_ID),
+        excludeGenreIds: (prev.excludeGenreIds || []).filter((id) => id === DOCUMENTARY_GENRE_ID),
+        includeSmartTags: (prev.includeSmartTags || []).filter((key) =>
+          isSmartFilterApplicableToMediaType(key, nextMediaType),
+        ),
+        excludeSmartTags: (prev.excludeSmartTags || []).filter((key) =>
+          isSmartFilterApplicableToMediaType(key, nextMediaType),
+        ),
+        ...(nextMediaType === 'tv'
+          ? { minRuntime: '', maxRuntime: '' }
+          : {
+              airingThisWeek: false,
+              excludeAiringThisWeek: false,
+              minSeasons: '',
+              maxSeasons: '',
+              tvStatus: '',
+            }),
+        sortBy: nextSort,
+      };
+    });
     setValidationError(null);
   }, []);
 
@@ -578,12 +641,19 @@ export function useDiscoverViewModel() {
 
   // TMDb popularity for the current media type — the fallback when Trakt is
   // unavailable (its /trending endpoint 403s on some networks). Keeps the
-  // pre-search rail populated instead of dropping to a blank prompt.
+  // pre-search rail populated with released, well-rated titles instead of
+  // dropping to a blank prompt or unreleased hype entries.
   const loadTmdbPopularFallback = useCallback(async (mediaType, token) => {
     try {
-      const data = await discoverTitles({ mediaType, sortBy: 'popularity.desc', page: 1 });
+      const data = await discoverTitles({
+        mediaType,
+        sortBy: 'popularity.desc',
+        minRating: 6.0,
+        page: 1,
+      });
       if (token !== trendingTokenRef.current) return;
-      const withPosters = (data.results || []).filter((item) => item.posterUrl);
+      const released = filterReleasedDiscoverItems(data.results || []);
+      const withPosters = released.filter((item) => item.posterUrl);
       setTrendingResults(withPosters);
       setTrendingError(withPosters.length === 0 ? 'Unable to load trending titles.' : null);
     } catch (inner) {
@@ -602,7 +672,7 @@ export function useDiscoverViewModel() {
         const raw = await fetchTraktTrending(mediaType, 20);
         const enriched = await enrichTraktItems(raw);
         if (token !== trendingTokenRef.current) return; // stale
-        const withPosters = enriched.filter((item) => item.posterUrl);
+        const withPosters = filterReleasedDiscoverItems(enriched).filter((item) => item.posterUrl);
         if (withPosters.length > 0) {
           setTrendingResults(withPosters);
         } else {
@@ -657,42 +727,46 @@ export function useDiscoverViewModel() {
       return `"To Year" must be between 1900 and ${curYear + 5}.`;
     }
 
-    if (f.minRuntime) {
-      const rawMin = parseInt(f.minRuntime, 10);
-      if (isNaN(rawMin) || rawMin < 0 || rawMin > 999) {
-        return 'Min runtime must be between 0 and 999.';
+    if (f.mediaType === 'movie') {
+      if (f.minRuntime) {
+        const rawMin = parseInt(f.minRuntime, 10);
+        if (isNaN(rawMin) || rawMin < 0 || rawMin > 999) {
+          return 'Min runtime must be between 0 and 999.';
+        }
       }
-    }
-    if (f.maxRuntime) {
-      const rawMax = parseInt(f.maxRuntime, 10);
-      if (isNaN(rawMax) || rawMax < 0 || rawMax > 999) {
-        return 'Max runtime must be between 0 and 999.';
+      if (f.maxRuntime) {
+        const rawMax = parseInt(f.maxRuntime, 10);
+        if (isNaN(rawMax) || rawMax < 0 || rawMax > 999) {
+          return 'Max runtime must be between 0 and 999.';
+        }
+      }
+
+      const minRuntime = appliedRuntime(f.minRuntime);
+      const maxRuntime = appliedRuntime(f.maxRuntime);
+      if (minRuntime != null && maxRuntime != null && minRuntime > maxRuntime) {
+        return 'Min runtime cannot be greater than max runtime';
       }
     }
 
-    const minRuntime = appliedRuntime(f.minRuntime);
-    const maxRuntime = appliedRuntime(f.maxRuntime);
-    if (minRuntime != null && maxRuntime != null && minRuntime > maxRuntime) {
-      return 'Min runtime cannot be greater than max runtime';
-    }
-
-    if (f.minSeasons) {
-      const rawMinS = parseInt(f.minSeasons, 10);
-      if (isNaN(rawMinS) || rawMinS < 1 || rawMinS > 99) {
-        return 'Min seasons must be between 1 and 99.';
+    if (f.mediaType === 'tv') {
+      if (f.minSeasons) {
+        const rawMinS = parseInt(f.minSeasons, 10);
+        if (isNaN(rawMinS) || rawMinS < 1 || rawMinS > 99) {
+          return 'Min seasons must be between 1 and 99.';
+        }
       }
-    }
-    if (f.maxSeasons) {
-      const rawMaxS = parseInt(f.maxSeasons, 10);
-      if (isNaN(rawMaxS) || rawMaxS < 1 || rawMaxS > 99) {
-        return 'Max seasons must be between 1 and 99.';
+      if (f.maxSeasons) {
+        const rawMaxS = parseInt(f.maxSeasons, 10);
+        if (isNaN(rawMaxS) || rawMaxS < 1 || rawMaxS > 99) {
+          return 'Max seasons must be between 1 and 99.';
+        }
       }
-    }
 
-    const minSeasons = appliedSeasons(f.minSeasons);
-    const maxSeasons = appliedSeasons(f.maxSeasons);
-    if (minSeasons != null && maxSeasons != null && minSeasons > maxSeasons) {
-      return 'Min seasons cannot be greater than max seasons.';
+      const minSeasons = appliedSeasons(f.minSeasons);
+      const maxSeasons = appliedSeasons(f.maxSeasons);
+      if (minSeasons != null && maxSeasons != null && minSeasons > maxSeasons) {
+        return 'Min seasons cannot be greater than max seasons.';
+      }
     }
 
     const ratingErr = validateRatingRange(f.minRating, f.maxRating);
@@ -732,7 +806,7 @@ export function useDiscoverViewModel() {
     };
   }
 
-  function resolveCanonicalCount(f, rawTotalResults) {
+  function resolveCanonicalCount(f, rawTotalResults, isEstimated = false) {
     const sig = filterSignatureWithoutSort(f);
     const cache = canonicalCountBySignatureRef.current;
     if (cache.has(sig)) {
@@ -742,19 +816,21 @@ export function useDiscoverViewModel() {
       const oldestKey = cache.keys().next().value;
       cache.delete(oldestKey);
     }
-    cache.set(sig, rawTotalResults);
-    return rawTotalResults;
+    const entry = { count: rawTotalResults, estimated: Boolean(isEstimated) };
+    cache.set(sig, entry);
+    return entry;
   }
 
   function dedupeAppend(previous, incoming) {
-    const seen = new Set(previous.map((item) => resultKey(item)));
-    const add = incoming.filter((item) => {
-      const key = resultKey(item);
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-    return [...previous, ...add];
+    return dedupeDiscoverItems(previous, incoming);
+  }
+
+  function fetchDiscoverPageCached(f, page) {
+    const apiFilters = buildDiscoverApiFilters(f);
+    const cacheKey = canonicalDiscoverQueryKey(apiFilters, page);
+    return queryCacheRef.current.getOrFetch(cacheKey, () =>
+      discoverTitles({ ...apiFilters, page }),
+    );
   }
 
   // Non-blocking day-label pass for the airing-this-week grid. The SET is already
@@ -825,19 +901,17 @@ export function useDiscoverViewModel() {
 
   // ── Search (Page 1) ────────────────────────────────────────────────────────
 
-  const search = useCallback(async (overrideFilters) => {
-    const activeFilters =
-      overrideFilters && typeof overrideFilters === 'object' && !overrideFilters.nativeEvent
-        ? overrideFilters
-        : filters;
-    const err = validate(activeFilters);
+  const search = useCallback(async () => {
+    const err = validate(filters);
     if (err) {
       setValidationError(err);
       return;
     }
 
     const token = ++searchTokenRef.current;
-    setLoading(true);
+    // Cancel any stale pagination lock so a new search can immediately paginate.
+    loadMoreInFlightRef.current = false;
+    setLoadingMore(false);
     setError(null);
     setErrorInfo(null);
     setLoadMoreError(null);
@@ -845,7 +919,34 @@ export function useDiscoverViewModel() {
     setEnrichingResults(false);
     // Snapshot the committed filters so `resultsStale` can tell when the live
     // filters drift away from what's on screen.
-    setSearchedFilters(activeFilters);
+    setSearchedFilters(filters);
+
+    // Fast path: if the debounced preview (or a recent search) already cached
+    // page 1 for these exact filters, apply it synchronously without flashing a
+    // loading state or firing a redundant network request.
+    const apiFilters = buildDiscoverApiFilters(filters);
+    const page1CacheKey = canonicalDiscoverQueryKey(apiFilters, 1);
+    const cachedPage1 = queryCacheRef.current.get(page1CacheKey);
+    if (cachedPage1) {
+      const canonical = resolveCanonicalCount(
+        filters,
+        cachedPage1.totalResults,
+        cachedPage1.isEstimatedTotal,
+      );
+      setLoading(false);
+      setResults(cachedPage1.results);
+      setTotalResults(canonical.count);
+      setTotalResultsEstimated(canonical.estimated);
+      setPreviewCount(canonical.count);
+      setPreviewCountEstimated(canonical.estimated);
+      setTotalPages(cachedPage1.totalPages);
+      setCurrentPage(1);
+      enrichVisibleResults(cachedPage1.results, token, filters);
+      enrichAirDays(cachedPage1.results, token, filters);
+      return;
+    }
+
+    setLoading(true);
     // NB: we deliberately do NOT clear results/totalResults/currentPage here.
     // Blanking to an empty grid + skeleton on every re-search threw away the
     // list the user was reading and flickered. Keeping the previous results in
@@ -853,16 +954,18 @@ export function useDiscoverViewModel() {
     // skeleton now shows only on a first search (results.length === 0).
 
     try {
-      const data = await discoverTitles({ ...buildDiscoverApiFilters(activeFilters), page: 1 });
+      const data = await fetchDiscoverPageCached(filters, 1);
       if (token !== searchTokenRef.current) return; // stale
-      const canonicalTotal = resolveCanonicalCount(activeFilters, data.totalResults);
+      const canonical = resolveCanonicalCount(filters, data.totalResults, data.isEstimatedTotal);
       setResults(data.results);
-      setTotalResults(canonicalTotal);
-      setPreviewCount(canonicalTotal);
+      setTotalResults(canonical.count);
+      setTotalResultsEstimated(canonical.estimated);
+      setPreviewCount(canonical.count);
+      setPreviewCountEstimated(canonical.estimated);
       setTotalPages(data.totalPages);
       setCurrentPage(1);
-      enrichVisibleResults(data.results, token, activeFilters);
-      enrichAirDays(data.results, token, activeFilters);
+      enrichVisibleResults(data.results, token, filters);
+      enrichAirDays(data.results, token, filters);
     } catch (e) {
       if (token !== searchTokenRef.current) return;
       const classified = classifyAppError(e);
@@ -871,7 +974,7 @@ export function useDiscoverViewModel() {
     } finally {
       if (token === searchTokenRef.current) setLoading(false);
     }
-  }, [filters, enrichAirDays, enrichVisibleResults]);
+  }, [filters]);
 
   // ── Live Preview Count ───────────────────────────────────────────────────────
   // Debounced, count-only /discover call on every settled filter change so the
@@ -887,6 +990,7 @@ export function useDiscoverViewModel() {
       previewTokenRef.current += 1; // cancel any in-flight preview
       setPreviewLoading(false);
       setPreviewCount(null);
+      setPreviewCountEstimated(false);
       return;
     }
 
@@ -894,25 +998,30 @@ export function useDiscoverViewModel() {
     if (canonicalCountBySignatureRef.current.has(sig)) {
       previewTokenRef.current += 1;
       setPreviewLoading(false);
-      setPreviewCount(canonicalCountBySignatureRef.current.get(sig));
+      const cached = canonicalCountBySignatureRef.current.get(sig);
+      setPreviewCount(cached.count);
+      setPreviewCountEstimated(cached.estimated);
       return;
     }
 
     const token = ++previewTokenRef.current;
-    setPreviewLoading(true);
     const handle = setTimeout(async () => {
+      if (token !== previewTokenRef.current) return;
+      setPreviewLoading(true);
       try {
-        const data = await discoverTitles({ ...buildDiscoverApiFilters(filters), page: 1 });
+        const data = await fetchDiscoverPageCached(filters, 1);
         if (token !== previewTokenRef.current) return;
-        const canonicalTotal = resolveCanonicalCount(filters, data.totalResults);
-        setPreviewCount(canonicalTotal);
+        const canonical = resolveCanonicalCount(filters, data.totalResults, data.isEstimatedTotal);
+        setPreviewCount(canonical.count);
+        setPreviewCountEstimated(canonical.estimated);
       } catch {
         if (token !== previewTokenRef.current) return;
         setPreviewCount(null); // best-effort; never blocks the real search
+        setPreviewCountEstimated(false);
       } finally {
         if (token === previewTokenRef.current) setPreviewLoading(false);
       }
-    }, 400);
+    }, 350);
 
     return () => clearTimeout(handle);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -925,23 +1034,62 @@ export function useDiscoverViewModel() {
   const loadMore = useCallback(async () => {
     if (loadingMore || loadMoreInFlightRef.current || currentPage >= totalPages) return;
 
+    const activeFilters = searchedFilters || filters;
+    const token = searchTokenRef.current;
     const nextPage = currentPage + 1;
     loadMoreInFlightRef.current = true;
     setLoadingMore(true);
     setLoadMoreError(null);
     try {
-      const data = await discoverTitles({ ...buildDiscoverApiFilters(filters), page: nextPage });
+      const data = await fetchDiscoverPageCached(activeFilters, nextPage);
+      if (token !== searchTokenRef.current) return;
+      const mergedLength = dedupeAppend(resultsRef.current, data.results).length;
       setResults((prev) => dedupeAppend(prev, data.results));
       setCurrentPage(nextPage);
-      enrichVisibleResults(data.results, searchTokenRef.current, filters);
-      enrichAirDays(data.results, searchTokenRef.current, filters);
+
+      const reconciled = reconcilePaginatedTotal({
+        loadedCount: mergedLength,
+        totalResults,
+        isEstimated: totalResultsEstimated,
+        isLastPage: nextPage >= totalPages,
+      });
+      setTotalResults(reconciled.totalResults);
+      setTotalResultsEstimated(reconciled.isEstimated);
+
+      // Keep the canonical count cache & live preview in sync when the user hasn't
+      // edited filters since this search (e.g. season-filtered total just finalized).
+      const sig = filterSignatureWithoutSort(activeFilters);
+      canonicalCountBySignatureRef.current.set(sig, {
+        count: reconciled.totalResults,
+        estimated: reconciled.isEstimated,
+      });
+      if (filtersEqual(filters, activeFilters)) {
+        setPreviewCount(reconciled.totalResults);
+        setPreviewCountEstimated(reconciled.isEstimated);
+      }
+
+      enrichVisibleResults(data.results, token, activeFilters);
+      enrichAirDays(data.results, token, activeFilters);
     } catch (e) {
+      if (token !== searchTokenRef.current) return;
       setLoadMoreError(classifyAppError(e).message || "Couldn't load more. Tap to retry.");
     } finally {
-      loadMoreInFlightRef.current = false;
-      setLoadingMore(false);
+      if (token === searchTokenRef.current) {
+        loadMoreInFlightRef.current = false;
+        setLoadingMore(false);
+      }
     }
-  }, [filters, currentPage, totalPages, loadingMore, enrichVisibleResults]);
+  }, [
+    filters,
+    searchedFilters,
+    currentPage,
+    totalPages,
+    totalResults,
+    totalResultsEstimated,
+    loadingMore,
+    enrichVisibleResults,
+    enrichAirDays,
+  ]);
 
   const hasMore = currentPage > 0 && currentPage < totalPages;
   const hasSearched = currentPage > 0;
@@ -953,6 +1101,8 @@ export function useDiscoverViewModel() {
   return {
     filters,
     updateFilter,
+    updateFilters,
+    setMediaType,
     setAiringThisWeek,
     setAiringState,
     toggleIncludeLanguage,
@@ -987,11 +1137,13 @@ export function useDiscoverViewModel() {
 
     results,
     totalResults,
+    totalResultsEstimated,
     hasMore,
     hasSearched,
     resultsStale,
 
     previewCount,
+    previewCountEstimated,
     previewLoading,
 
     trendingResults,

@@ -1,19 +1,25 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { FlatList, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
 import { TvFocusable } from './TvFocusable';
 import { TvPosterCard } from './TvPosterCard';
 import { TvContentRail } from './TvContentRail';
-import { GOLD_ACCENT } from '../theme/programme';
 import { fonts } from '../theme/tokens';
 import { getUserWatchlistCollections, watchlistEntryKey } from '../lib/watchlistModel';
 import { sortRailItems } from '../lib/railSort';
-import { TV_SPACE, TV_TYPE } from './tvTheme';
+import { TV_COLORS, TV_FOCUS, TV_GRADIENTS, TV_SPACE, TV_TYPE } from './tvTheme';
 
-const PAGE_SIZE = 60;
+function isItemSaved(savedKeys, item) {
+  const key = watchlistEntryKey(item);
+  if (!savedKeys || !key) return false;
+  if (typeof savedKeys.has === 'function') return savedKeys.has(key);
+  return Array.isArray(savedKeys) && savedKeys.includes(key);
+}
 
 /**
- * S10a: 10-Foot Watchlist & Custom Collections Screen.
- * Clean borderless canvas with horizontal collection shelves and fast paginated grid.
+ * S10a: Apple TV+ 10-Foot Watchlist Screen.
+ * Clean filter pills (All, Movies, TV Shows, Collections, Downloads), 1-click Quick Remove
+ * mode toggle, and spacious 3-column 16:9 landscape grid.
  */
 export function TvWatchlistScreen({
   watchlist = [],
@@ -21,11 +27,12 @@ export function TvWatchlistScreen({
   savedKeys,
   onSelectItem,
   onToggleWatchlist,
+  onNavigateTab,
 }) {
   const scrollRef = useRef(null);
-  const [selectedFilter, setSelectedFilter] = useState('shelves');
-  const [sortMode, setSortMode] = useState('rating');
-  const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+  const [selectedFilter, setSelectedFilter] = useState('all'); // 'all' | 'movie' | 'tv' | 'shelves' | <collectionId>
+  const [sortMode, setSortMode] = useState('rating'); // 'rating' | 'year'
+  const [quickRemoveMode, setQuickRemoveMode] = useState(false);
 
   const handleRailFocus = useCallback((railY) => {
     if (typeof railY === 'number') {
@@ -61,11 +68,6 @@ export function TvWatchlistScreen({
     return sortRailItems(base, sortMode);
   }, [watchlist, selectedFilter, sortMode]);
 
-  const visibleGridItems = useMemo(
-    () => filteredItems.slice(0, visibleLimit),
-    [filteredItems, visibleLimit],
-  );
-
   const moviesCount = useMemo(
     () => watchlist.filter((i) => i.mediaType === 'movie').length,
     [watchlist],
@@ -75,271 +77,413 @@ export function TvWatchlistScreen({
     [watchlist],
   );
 
-  const handleSelectTab = (key) => {
-    setSelectedFilter(key);
-    setVisibleLimit(PAGE_SIZE);
-  };
+  const handleCardPress = useCallback(
+    (item) => {
+      if (quickRemoveMode) {
+        onToggleWatchlist?.(item);
+      } else {
+        onSelectItem?.(item);
+      }
+    },
+    [quickRemoveMode, onToggleWatchlist, onSelectItem],
+  );
 
-  return (
-    <ScrollView
-      ref={scrollRef}
-      style={styles.container}
-      contentContainerStyle={styles.scrollContent}
-      showsVerticalScrollIndicator={false}
-    >
+  const filterTabs = useMemo(() => {
+    const base = [
+      { key: 'all', label: `All (${watchlist.length})` },
+      { key: 'movie', label: `Movies (${moviesCount})` },
+      { key: 'tv', label: `TV Shows (${tvCount})` },
+    ];
+    if (collectionShelves.length > 0) {
+      base.push({ key: 'shelves', label: `Collections (${collectionShelves.length})` });
+    }
+    return base;
+  }, [watchlist.length, moviesCount, tvCount, collectionShelves.length]);
+
+  const renderHeader = (
+    <View style={styles.headerWrap}>
       <View style={styles.headerBlock}>
-        <Text style={styles.title}>
-          Watchlist ({selectedFilter === 'shelves' ? watchlist.length : filteredItems.length})
-        </Text>
+        <View style={styles.titleGroup}>
+          <Text style={styles.title}>Watchlist</Text>
+          <Text style={styles.countText}>
+            {selectedFilter === 'shelves'
+              ? `${watchlist.length} saved`
+              : `${filteredItems.length} ${filteredItems.length === 1 ? 'title' : 'titles'}`}
+          </Text>
+        </View>
 
-        <TvFocusable
-          appearance="text"
-          onPress={() => setSortMode((prev) => (prev === 'rating' ? 'year' : 'rating'))}
-          scaleOnFocus={1.04}
-          borderRadius={6}
-          style={styles.sortPill}
-        >
-          {({ focused }) => (
-            <Text style={[styles.sortText, focused && styles.textFocused]}>
-              {sortMode === 'rating' ? 'Highest Rated' : 'Release Year'}
-            </Text>
-          )}
-        </TvFocusable>
+        <View style={styles.headerActions}>
+          <TvFocusable
+            appearance="pill"
+            onPress={() => setQuickRemoveMode((prev) => !prev)}
+            scaleOnFocus={TV_FOCUS.scaleSmall}
+            borderRadius={999}
+            style={[styles.controlPill, quickRemoveMode && styles.quickRemoveActive]}
+            accessibilityLabel="Toggle quick remove mode"
+          >
+            {({ focused }) => (
+              <Text
+                style={[
+                  styles.controlText,
+                  quickRemoveMode && styles.quickRemoveText,
+                  focused && styles.textFocused,
+                ]}
+              >
+                {quickRemoveMode ? 'Quick Remove: ON' : 'Quick Remove'}
+              </Text>
+            )}
+          </TvFocusable>
+
+          <TvFocusable
+            appearance="pill"
+            onPress={() => setSortMode((prev) => (prev === 'rating' ? 'year' : 'rating'))}
+            scaleOnFocus={TV_FOCUS.scaleSmall}
+            borderRadius={999}
+            style={styles.controlPill}
+          >
+            {({ focused }) => (
+              <Text style={[styles.controlText, focused && styles.textFocused]}>
+                Sort: {sortMode === 'rating' ? 'Top Rated' : 'Year'}
+              </Text>
+            )}
+          </TvFocusable>
+
+          {onNavigateTab ? (
+            <TvFocusable
+              appearance="pill"
+              onPress={() => onNavigateTab('downloads')}
+              scaleOnFocus={TV_FOCUS.scaleSmall}
+              borderRadius={999}
+              style={styles.controlPill}
+            >
+              {({ focused }) => (
+                <Text style={[styles.controlText, focused && styles.textFocused]}>
+                  Downloads
+                </Text>
+              )}
+            </TvFocusable>
+          ) : null}
+        </View>
       </View>
 
-      {/* Filter Strip */}
+      {quickRemoveMode ? (
+        <View style={styles.quickRemoveBanner}>
+          <Text style={styles.quickRemoveHint}>
+            Quick Remove active — press Select on any poster to remove it from your Watchlist.
+          </Text>
+        </View>
+      ) : null}
+
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.filterStrip}
       >
-        {[
-          { key: 'shelves', label: `Collections (${collectionShelves.length})` },
-          { key: 'all', label: `All Saved (${watchlist.length})` },
-          { key: 'movie', label: `Films (${moviesCount})` },
-          { key: 'tv', label: `TV Series (${tvCount})` },
-          ...userCols.map((c) => {
-            const cnt = watchlist.filter(
-              (item) => Array.isArray(item.collectionIds) && item.collectionIds.includes(c.id),
-            ).length;
-            return { key: c.id, label: `${c.name} (${cnt})` };
-          }),
-        ].map((tab, idx) => {
+        {filterTabs.map((tab, idx) => {
           const active = selectedFilter === tab.key;
           return (
             <TvFocusable
               key={tab.key}
-              appearance="text"
+              appearance="pill"
               hasTVPreferredFocus={idx === 0}
-              onPress={() => handleSelectTab(tab.key)}
-              scaleOnFocus={1.04}
-              borderRadius={6}
-              style={styles.filterPill}
+              onPress={() => setSelectedFilter(tab.key)}
+              scaleOnFocus={TV_FOCUS.scaleSmall}
+              borderRadius={999}
+              style={[styles.pillBase, !active && styles.pillIdle]}
             >
-              {({ focused }) => (
-                <View style={styles.filterInner}>
-                  <Text
-                    style={[
-                      styles.filterPillText,
-                      active && styles.filterPillTextActive,
-                      focused && styles.textFocused,
-                    ]}
+              {({ focused }) =>
+                active ? (
+                  <LinearGradient
+                    colors={TV_GRADIENTS.selection}
+                    start={{ x: 0, y: 0 }}
+                    end={{ x: 1, y: 1 }}
+                    style={styles.pillGradient}
                   >
+                    <Text style={styles.pillTextSelected}>{tab.label}</Text>
+                  </LinearGradient>
+                ) : (
+                  <Text style={[styles.pillText, focused && styles.textFocused]}>
                     {tab.label}
                   </Text>
-                  {active ? <View style={styles.activeUnderline} /> : null}
-                </View>
-              )}
+                )
+              }
+            </TvFocusable>
+          );
+        })}
+
+        {userCols.map((c) => {
+          const cnt = watchlist.filter(
+            (item) => Array.isArray(item.collectionIds) && item.collectionIds.includes(c.id),
+          ).length;
+          if (cnt === 0) return null;
+          const active = selectedFilter === c.id;
+          return (
+            <TvFocusable
+              key={c.id}
+              appearance="pill"
+              onPress={() => setSelectedFilter(c.id)}
+              scaleOnFocus={TV_FOCUS.scaleSmall}
+              borderRadius={999}
+              style={[styles.pillBase, !active && styles.pillIdle]}
+            >
+              {({ focused }) =>
+                active ? (
+                  <LinearGradient
+                    colors={TV_GRADIENTS.selection}
+                    start={{ x: 0, y: 0 }}
+                    end={{ x: 1, y: 1 }}
+                    style={styles.pillGradient}
+                  >
+                    <Text style={styles.pillTextSelected}>{`${c.name} (${cnt})`}</Text>
+                  </LinearGradient>
+                ) : (
+                  <Text style={[styles.pillText, focused && styles.textFocused]}>
+                    {`${c.name} (${cnt})`}
+                  </Text>
+                )
+              }
             </TvFocusable>
           );
         })}
       </ScrollView>
+    </View>
+  );
 
-      {watchlist.length === 0 ? (
+  const renderGridItem = useCallback(
+    ({ item }) => (
+      <TvPosterCard
+        item={item}
+        variant="landscape"
+        saved={isItemSaved(savedKeys, item)}
+        onPress={handleCardPress}
+        onLongPress={onToggleWatchlist}
+      />
+    ),
+    [savedKeys, handleCardPress, onToggleWatchlist],
+  );
+
+  if (watchlist.length === 0) {
+    return (
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
+        {renderHeader}
         <View style={styles.emptyBox}>
-          <Text style={styles.emptyTitle}>No saved titles in this view</Text>
+          <Text style={styles.emptyTitle}>Your Watchlist is empty</Text>
           <Text style={styles.emptySub}>
-            Open any Movie or TV Series and select “Add to Watchlist” to build your personal cinema shelf.
+            Open any Movie or TV Show and select “+ Watchlist” to build your personal cinema shelf.
           </Text>
         </View>
-      ) : selectedFilter === 'shelves' ? (
-        <View>
-          {collectionShelves.map((shelf) => (
-            <TvContentRail
-              key={shelf.col.id}
-              title={shelf.col.name}
-              data={shelf.items.slice(0, 32)}
-              savedKeys={savedKeys}
-              onSelectItem={onSelectItem}
-              onToggleWatchlist={onToggleWatchlist}
-              onExplore={() => handleSelectTab(shelf.col.id)}
-              onRailFocus={handleRailFocus}
-            />
-          ))}
-        </View>
-      ) : (
-        <View>
-          <View style={styles.gridWrap}>
-            {visibleGridItems.map((item, idx) => {
-              const key = watchlistEntryKey(item);
-              const saved = Boolean(
-                savedKeys &&
-                  key &&
-                  (typeof savedKeys.has === 'function'
-                    ? savedKeys.has(key)
-                    : Array.isArray(savedKeys) && savedKeys.includes(key)),
-              );
-              return (
-                <TvPosterCard
-                  key={`${key || item.tmdbId || idx}-${idx}`}
-                  item={item}
-                  variant="grid"
-                  saved={saved}
-                  onPress={onSelectItem}
-                  onLongPress={onToggleWatchlist}
-                />
-              );
-            })}
-          </View>
+      </ScrollView>
+    );
+  }
 
-          {filteredItems.length > visibleLimit ? (
-            <View style={styles.loadMoreWrap}>
-              <TvFocusable
-                appearance="text"
-                onPress={() => setVisibleLimit((prev) => prev + PAGE_SIZE)}
-                scaleOnFocus={1.04}
-                borderRadius={8}
-                style={styles.loadMoreBtn}
-              >
-                {({ focused }) => (
-                  <Text style={[styles.loadMoreText, focused && styles.textFocused]}>
-                    Show More ({visibleLimit} of {filteredItems.length})
-                  </Text>
-                )}
-              </TvFocusable>
-            </View>
-          ) : null}
-        </View>
-      )}
-    </ScrollView>
+  if (selectedFilter === 'shelves') {
+    return (
+      <ScrollView
+        ref={scrollRef}
+        style={styles.container}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
+        {renderHeader}
+        {collectionShelves.map((shelf) => (
+          <TvContentRail
+            key={shelf.col.id}
+            title={shelf.col.name}
+            subtitle={`${shelf.count} ${shelf.count === 1 ? 'title' : 'titles'}`}
+            data={shelf.items.slice(0, 32)}
+            variant="landscape"
+            savedKeys={savedKeys}
+            onSelectItem={handleCardPress}
+            onToggleWatchlist={onToggleWatchlist}
+            onExplore={() => setSelectedFilter(shelf.col.id)}
+            onRailFocus={handleRailFocus}
+          />
+        ))}
+      </ScrollView>
+    );
+  }
+
+  return (
+    <View style={styles.container}>
+      <FlatList
+        data={filteredItems}
+        numColumns={3}
+        keyExtractor={(item, idx) => `${watchlistEntryKey(item) || item.tmdbId || idx}-${idx}`}
+        renderItem={renderGridItem}
+        ListHeaderComponent={renderHeader}
+        ListEmptyComponent={
+          <View style={styles.emptyBox}>
+            <Text style={styles.emptyTitle}>No saved titles in this filter</Text>
+          </View>
+        }
+        columnWrapperStyle={styles.gridRow}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+        initialNumToRender={9}
+        maxToRenderPerBatch={9}
+        windowSize={5}
+        removeClippedSubviews={false}
+      />
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    backgroundColor: '#040301',
+    backgroundColor: TV_COLORS.canvas,
     flex: 1,
   },
   scrollContent: {
     paddingBottom: 64,
     paddingTop: 14,
   },
+  headerWrap: {
+    marginBottom: 18,
+  },
   headerBlock: {
     alignItems: 'center',
     flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 14,
     justifyContent: 'space-between',
-    marginBottom: 10,
+    marginBottom: 12,
     paddingHorizontal: TV_SPACE.overscanX,
   },
+  titleGroup: {
+    alignItems: 'baseline',
+    flexDirection: 'row',
+    gap: 12,
+  },
   title: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.display,
     fontSize: TV_TYPE.h1,
     fontWeight: '800',
   },
-  sortPill: {
+  countText: {
+    color: TV_COLORS.textMuted,
+    fontFamily: fonts.label,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '600',
+  },
+  headerActions: {
     alignItems: 'center',
+    flexDirection: 'row',
+    gap: 10,
+  },
+  controlPill: {
+    alignItems: 'center',
+    backgroundColor: TV_COLORS.glassPill,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderRadius: 999,
+    borderWidth: 1,
     justifyContent: 'center',
     minHeight: TV_SPACE.chipMin,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
   },
-  sortText: {
-    color: GOLD_ACCENT,
+  controlText: {
+    color: TV_COLORS.textSecondary,
+    fontFamily: fonts.label,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '600',
+  },
+  quickRemoveActive: {
+    backgroundColor: TV_COLORS.excludeFill,
+    borderColor: TV_COLORS.excludeBorder,
+  },
+  quickRemoveText: {
+    color: TV_COLORS.excludeText,
+    fontFamily: fonts.heading,
+    fontWeight: '700',
+  },
+  quickRemoveBanner: {
+    backgroundColor: TV_COLORS.excludeFill,
+    borderColor: TV_COLORS.excludeBorder,
+    borderRadius: 10,
+    borderWidth: 1,
+    marginBottom: 12,
+    marginHorizontal: TV_SPACE.overscanX,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+  },
+  quickRemoveHint: {
+    color: TV_COLORS.excludeText,
+    fontFamily: fonts.label,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '600',
+  },
+  filterStrip: {
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: TV_SPACE.overscanX,
+    paddingVertical: 4,
+  },
+  pillBase: {
+    alignItems: 'center',
+    borderRadius: 999,
+    justifyContent: 'center',
+    minHeight: TV_SPACE.chipMin,
+    overflow: 'hidden',
+  },
+  pillIdle: {
+    backgroundColor: TV_COLORS.glassPill,
+    borderColor: TV_COLORS.glassPillBorder,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  pillGradient: {
+    alignItems: 'center',
+    borderRadius: 999,
+    justifyContent: 'center',
+    minHeight: TV_SPACE.chipMin,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  pillText: {
+    color: TV_COLORS.textSecondary,
+    fontFamily: fonts.label,
+    fontSize: TV_TYPE.meta,
+    fontWeight: '600',
+  },
+  pillTextSelected: {
+    color: TV_COLORS.goldInk,
     fontFamily: fonts.heading,
     fontSize: TV_TYPE.meta,
-    fontWeight: '700',
+    fontWeight: '800',
   },
   textFocused: {
     color: '#FFFFFF',
     fontWeight: '800',
   },
-  filterStrip: {
-    alignItems: 'center',
-    gap: 14,
-    marginBottom: 20,
+  gridRow: {
+    gap: TV_SPACE.cardGap,
+    marginBottom: TV_SPACE.cardGap,
     paddingHorizontal: TV_SPACE.overscanX,
-    paddingVertical: 4,
-  },
-  filterPill: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: TV_SPACE.chipMin,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  filterInner: {
-    alignItems: 'center',
-  },
-  filterPillText: {
-    color: '#ABA59B',
-    fontFamily: fonts.label,
-    fontSize: TV_TYPE.meta,
-    fontWeight: '600',
-  },
-  filterPillTextActive: {
-    color: GOLD_ACCENT,
-    fontFamily: fonts.heading,
-    fontWeight: '700',
-  },
-  activeUnderline: {
-    backgroundColor: GOLD_ACCENT,
-    borderRadius: 1,
-    height: 2,
-    marginTop: 4,
-    width: '100%',
   },
   emptyBox: {
     alignItems: 'center',
     marginHorizontal: TV_SPACE.overscanX,
-    marginTop: 24,
+    marginTop: 28,
     padding: 36,
   },
   emptyTitle: {
-    color: '#F5EEE1',
+    color: TV_COLORS.textPrimary,
     fontFamily: fonts.heading,
     fontSize: 18,
     fontWeight: '700',
     marginTop: 10,
   },
   emptySub: {
-    color: '#C7C1B7',
+    color: TV_COLORS.textSecondary,
     fontFamily: fonts.body,
     fontSize: TV_TYPE.meta,
-    marginTop: 6,
+    marginTop: 8,
     textAlign: 'center',
-  },
-  gridWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: TV_SPACE.cardGap,
-    paddingHorizontal: TV_SPACE.overscanX,
-  },
-  loadMoreWrap: {
-    alignItems: 'center',
-    marginTop: 28,
-  },
-  loadMoreBtn: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: TV_SPACE.targetMin,
-    paddingHorizontal: 18,
-    paddingVertical: 8,
-  },
-  loadMoreText: {
-    color: GOLD_ACCENT,
-    fontFamily: fonts.heading,
-    fontSize: TV_TYPE.button,
-    fontWeight: '700',
   },
 });

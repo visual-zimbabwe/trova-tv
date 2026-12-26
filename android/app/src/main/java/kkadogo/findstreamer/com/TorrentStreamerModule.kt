@@ -1,5 +1,6 @@
 package kkadogo.findstreamer.com
 
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
@@ -58,46 +59,49 @@ class TorrentStreamerModule(reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun launchPlayer(streamUrl: String, title: String?, subtitleUri: String?, promise: Promise) {
+        val context = reactApplicationContext.currentActivity ?: reactApplicationContext
+        // Always launch mpv-android directly first (no app chooser)
+        val mpvIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(streamUrl), "video/*")
+            component = ComponentName("is.xyz.mpv", "is.xyz.mpv.MPVActivity")
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            putExtra("secure_uri", true)
+            if (!title.isNullOrBlank()) {
+                putExtra("title", title)
+            }
+            if (!subtitleUri.isNullOrBlank()) {
+                val subUri = Uri.parse(subtitleUri)
+                val subArray = arrayOf<Parcelable>(subUri)
+                putExtra("subs", subArray)
+                putExtra("subs.enable", subArray)
+                putExtra("subtitles_location", subtitleUri)
+            }
+        }
+
         try {
-            val context = reactApplicationContext.currentActivity ?: reactApplicationContext
-            // Launch built-in 10-foot Android TV TrovaPlayerActivity (which also supports 1-key switch to mpv)
-            val tvPlayerIntent = Intent(context, TrovaPlayerActivity::class.java).apply {
-                data = Uri.parse(streamUrl)
-                putExtra("streamUrl", streamUrl)
-                putExtra("title", title ?: "Trova TV Stream")
-                if (!subtitleUri.isNullOrBlank()) {
-                    putExtra("subtitleUri", subtitleUri)
-                }
-                if (reactApplicationContext.currentActivity == null) {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-            }
-            context.startActivity(tvPlayerIntent)
+            context.startActivity(mpvIntent)
             promise.resolve(true)
-        } catch (e: Throwable) {
-            // Fallback to mpv if installed
+        } catch (_: ActivityNotFoundException) {
+            // Fall back to built-in TrovaPlayerActivity only if is.xyz.mpv is not installed
             try {
-                val context = reactApplicationContext.currentActivity ?: reactApplicationContext
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(Uri.parse(streamUrl), "video/*")
-                    component = ComponentName("is.xyz.mpv", "is.xyz.mpv.MPVActivity")
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                    if (!title.isNullOrBlank()) {
-                        putExtra("title", title)
-                    }
+                val tvPlayerIntent = Intent(context, TrovaPlayerActivity::class.java).apply {
+                    data = Uri.parse(streamUrl)
+                    putExtra("streamUrl", streamUrl)
+                    putExtra("title", title ?: "Trova TV Stream")
                     if (!subtitleUri.isNullOrBlank()) {
-                        val subUri = Uri.parse(subtitleUri)
-                        val subArray = arrayOf<Parcelable>(subUri)
-                        putExtra("subs", subArray)
-                        putExtra("subs.enable", subArray)
-                        putExtra("subtitles_location", subtitleUri)
+                        putExtra("subtitleUri", subtitleUri)
+                    }
+                    if (reactApplicationContext.currentActivity == null) {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
                     }
                 }
-                context.startActivity(intent)
+                context.startActivity(tvPlayerIntent)
                 promise.resolve(true)
-            } catch (mpvErr: Throwable) {
-                promise.reject("LAUNCH_PLAYER_ERROR", e.message, e)
+            } catch (fallbackErr: Throwable) {
+                promise.reject("LAUNCH_PLAYER_ERROR", fallbackErr.message, fallbackErr)
             }
+        } catch (e: Throwable) {
+            promise.reject("LAUNCH_PLAYER_ERROR", e.message, e)
         }
     }
 }
